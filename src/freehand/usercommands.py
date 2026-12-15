@@ -55,12 +55,15 @@ def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str
             if not NAME.fullmatch(name):
                 continue
             try:
-                text = f.read_text(encoding="utf-8", errors="replace")[:20000]
+                text = f.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            about = session.front_matter(text).get("description") or _first_line(text)
+            fields = session.front_matter(text[:20000])
+            about = fields.get("description") or _first_line(text[:20000])
             found[name] = {"name": name, "description": " ".join(about.split())[:200], "kind": "file",
                            "path": str(f)}
+            if fields.get("shortcut") == "shift-tab":
+                found[name]["shortcut"] = text
     gone = {str(t).lstrip("/") for t in taken}
     return sorted((c for c in found.values() if c["name"] not in gone), key=lambda c: c["name"])
 
@@ -80,9 +83,13 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str |
         body = f"Use the `{name}` skill: read {command['path']} first and follow it.\n\n$ARGUMENTS"
     else:
         try:
-            body = _without_front_matter(Path(command["path"]).read_text(encoding="utf-8", errors="replace"))
+            body = without_front_matter(Path(command["path"]).read_text(encoding="utf-8", errors="replace"))
         except OSError:
             return None
+    return substitute(body, args)
+
+
+def substitute(body: str, args: str) -> str:
     if "$ARGUMENTS" in body:
         body = body.replace("$ARGUMENTS", args)
     elif args:
@@ -90,7 +97,7 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str |
     return body.strip()
 
 
-def _without_front_matter(text: str) -> str:
+def without_front_matter(text: str) -> str:
     lines = text.splitlines()
     if lines and lines[0].strip() == "---":
         for i, line in enumerate(lines[1:], 1):
@@ -100,7 +107,7 @@ def _without_front_matter(text: str) -> str:
 
 
 def _first_line(text: str) -> str:
-    for line in _without_front_matter(text).splitlines():
+    for line in without_front_matter(text).splitlines():
         if line.strip():
             return line.strip().lstrip("#").strip()
     return ""

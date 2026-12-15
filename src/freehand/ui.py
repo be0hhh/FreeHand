@@ -1332,18 +1332,22 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
+        if self.prompt is not None:
+            self.prompt.pinned = None  # never carry a project command into another chat
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
-        hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
+        # Trust and command lookup belong to the same session, including on CLI --resume.
+        self.cwd = Path(self.agent.cfg.get("workdir") or self.cwd)
+        hooks.attach(self.agent, session_dir, self.cwd)
         self.fresh = not self.resumed or not self.agent.items
-        self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
+        self.renderer.workdir = self.cwd
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
-        self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
+        self.snaps = Snapshots(session_dir, self.cwd)
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
 
@@ -1796,7 +1800,12 @@ class Interactive:
                 self.say(f"{cmd} failed, {exc.strerror or exc}{where}", "err")
                 return None
         model_text: str | None = None
-        if re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", cmd):
+        if self.prompt and self.prompt.pinned and (prefix := self.prompt.prefix_for(text)):
+            # Use the exact source validated on Enter. Keep the editable draft free of injected slash commands.
+            body = usercommands.without_front_matter(self.prompt.pinned["shortcut"])
+            model_text = usercommands.substitute(body, stripped)
+            stripped = prefix + " " + stripped
+        elif re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", cmd):
             # a command of your own, a skill by name, /init or /review: its text is the message
             model_text = usercommands.expand(self.cwd, stripped, project=self.trusted(), taken=COMMANDS)
         if model_text is None and re.fullmatch(r"/[a-z0-9_-]+", cmd):
@@ -1875,13 +1884,23 @@ class Interactive:
 
     def trusted(self) -> bool:
         """Whether this folder's own instructions, skills and commands are used (decided when the session began)."""
-        return self.agent.cfg.get("project_instructions", True) is not False
+        return self.cwd.is_dir() and self.agent.cfg.get("project_instructions", True) is not False
+
+    def shortcut(self) -> dict[str, str] | None:
+        """Resolve on pin and submit; a changed file or a same-named fallback must not receive the draft."""
+        try:
+            commands = usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS.keys() | ALIASES.keys())
+        except (OSError, ValueError):
+            return None
+        matches = [c for c in commands if "shortcut" in c]
+        return matches[0] if len(matches) == 1 else None
 
     def menu_commands(self) -> dict[str, str]:
         """The `/` menu: Freehand's commands, then the ones that are messages (yours, the project's when it is
         trusted, the skills by name, /init and /review)."""
+        commands = usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS.keys() | ALIASES.keys())
         mine = {"/" + c["name"]: c["description"] + (" (skill)" if c["kind"] == "skill" else "")
-                for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
+                for c in commands}
         return {**COMMANDS, **mine}
 
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
@@ -3003,20 +3022,20 @@ class Interactive:
                             self.say(f"Not deleted: {exc}", "err")
                 continue
             chosen = found[pick]
+            if not chosen.get("cwd") or not Path(chosen["cwd"]).is_dir():
+                self.say("The session folder is unavailable. Staying in this chat.", "warn")
+                return
+            before = self.cwd
             self.open(chosen["path"])
             self.forget_inputs()
-            where = Path(str(chosen.get("cwd") or self.cwd))
-            moved = where != self.cwd and where.is_dir()
-            if moved:                                        # its folder: commands and @ files are there
-                self.cwd = where
-                if self.prompt is not None:
-                    self.prompt.files = inputs.FileIndex(where)
-                    history = self.prompt.buffer.history
-                    if isinstance(history, inputs.ProjectHistory):
-                        history.cwd = str(where)
+            if self.cwd != before and self.prompt is not None:
+                self.prompt.files = inputs.FileIndex(self.cwd)
+                history = self.prompt.buffer.history
+                if isinstance(history, inputs.ProjectHistory):
+                    history.cwd = str(self.cwd)
             self.start_over()
-            if moved:
-                self.say(f"This session works in {short_path(where)}: commands and @ files are from there now.",
+            if self.cwd != before:
+                self.say(f"This session works in {short_path(self.cwd)}: commands and @ files are from there now.",
                          "dim")
             return
 

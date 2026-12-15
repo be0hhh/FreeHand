@@ -113,6 +113,7 @@ class Host(Protocol):
     def paste_image(self) -> str | None: ...
     def expand_last(self) -> None: ...
     def take_back(self) -> str | None: ...
+    def shortcut(self) -> dict[str, str] | None: ...
 
 
 def fit(text: str, width: int) -> str:
@@ -750,6 +751,7 @@ class InputArea:
         self.menu: list[tuple[str, str, str]] = []      # (text to insert, label, description)
         self.menu_at = 0
         self.menu_closed = False
+        self.pinned: dict[str, str] | None = None
         self.help = False
         self.help_page = 0
         self.flash_text, self.flash_until = "", 0.0
@@ -950,8 +952,17 @@ class InputArea:
         self.menu_closed = not insert.endswith("/")
         return insert
 
+    def prefix_for(self, text: str) -> str:
+        # An absolute path such as /tmp/main.py is a message, not a slash command.
+        if not self.pinned or text.startswith("!") or re.match(r"/[a-z0-9_-]+(?:\s|$)", text):
+            return ""
+        return "/" + self.pinned["name"]
+
     def _submit(self) -> None:
         text = self.buffer.text
+        if text.strip() and self.prefix_for(text) and self.pinned != self.host.shortcut():
+            self.flash("Shortcut changed · Shift+Tab to unpin before sending", 3.0)
+            return
         if text.strip():
             # what a placeholder stands for: recalled later, "[Pasted text #1 +60 lines]" pointed at nothing
             keep = getattr(self.host, "for_history", None)
@@ -1045,6 +1056,21 @@ class InputArea:
         @kb.add("tab", filter=menu & typing)
         def _(event: Any) -> None:
             self._accept_menu()
+
+        @kb.add(Keys.BackTab, filter=typing & ~menu & ~helping)
+        def _(event: Any) -> None:
+            if self.host.busy:
+                self.flash("Change the shortcut once the model is idle", 2.0)
+                return
+            if self.pinned:
+                self.pinned = None
+                self.flash("Command unpinned", 2.0)
+                return
+            self.pinned = self.host.shortcut()
+            if self.pinned:
+                self.flash(f"/{self.pinned['name']} pinned · Shift+Tab to unpin", 2.0)
+            else:
+                self.flash("Set shortcut: shift-tab on one Markdown command", 2.0)
 
         # with messages queued while the model works, ↑ on an empty input takes the last one back
         taking = Condition(lambda: self.host.busy and bool(getattr(self.host, "queued", None)))
@@ -1259,6 +1285,8 @@ class InputArea:
 
         def prefix(line: int, wrap: int) -> Fragments:
             if line == 0 and wrap == 0:                 # in shell mode the typed ! is the mark (ShellMark)
+                if name := self.prefix_for(self.buffer.text):
+                    return [("class:accent.bold", name + " › ")]
                 return [] if self.shell_mode() else [("class:accent.bold", "› ")]
             return [("", "  ")]
 

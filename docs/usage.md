@@ -151,6 +151,14 @@ is a command named after it, in the terminal and the browser: `/fix-issue 42` se
 with `42` put in at `$ARGUMENTS` (or after the text). A `description:` between `---` lines at the top is shown in
 the `/` menu. It sends a message as you would type it; Freehand's own commands keep their names.
 
+In the terminal, put `shortcut: shift-tab` in the front matter of **one** Markdown command. Press
+**Shift+Tab** while idle to pin that command before ordinary messages. The name stays visible beside the prompt.
+Press it again to unpin. For example, pinning `/explain` and sending `main.py` is the same as typing
+`/explain main.py`. Pinning does not send anything, grant permissions or restrict tools. An explicit `/` command
+or `!` shell line still works as typed. Opening a different chat clears the pin. With no unique shortcut, the
+key will not pick a command for you. If the file changes or another command takes its place, Enter keeps
+the draft in the input. Unpin and choose again to use the new command.
+
 ## MCP servers
 
 Freehand gives the model one tool, bash, and MCP does not change that: a server is reached with a command.

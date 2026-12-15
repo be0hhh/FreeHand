@@ -878,3 +878,67 @@ def test_the_model_list_is_kept_and_fetched_again_behind_it_when_old(monkeypatch
     ui.warm_models(other)
     wait_until(lambda: ui.models_key(other) in ui._models_seen, what="the warm fetch")
     assert len(calls) == 3
+
+
+def test_shift_tab_pins_a_message_command_without_sending_or_changing_the_draft(tmp_path):
+    from freehand.runtime import auth
+    commands = auth.home() / "commands"
+    commands.mkdir(parents=True)
+    (commands / "explain.md").write_text("---\nshortcut: shift-tab\n---\nExplain $ARGUMENTS briefly.")
+    srv, drv = started(tmp_path, [[say("one")], [say("two")], [say("three")]])
+    try:
+        drv.send("file.py\x1b[Z")
+        wait_until(lambda: drv.app.prompt.prefix_for("") == "/explain", what="pinned command")
+        assert drv.app.prompt.buffer.text == "file.py" and not srv.requests
+        drv.turn("")
+        drv.turn("/tmp/next.py")
+        drv.send("\x1b[Z")
+        wait_until(lambda: not drv.app.prompt.pinned, what="unpinned command")
+        drv.turn("last.py")
+        assert "Explain file.py briefly." in json.dumps(srv.requests[0]["input"])
+        assert "Explain /tmp/next.py briefly." in json.dumps(srv.requests[1]["input"])
+        assert "Explain last.py briefly." not in json.dumps(srv.requests[2]["input"])
+        assert "last.py" in json.dumps(srv.requests[2]["input"])
+        drv.send("\x1b[Z")
+        wait_until(lambda: drv.app.prompt.prefix_for("") == "/explain", what="pinned command")
+        drv.send("/new\r")
+        said(drv, "New session")
+        assert not drv.app.prompt.pinned and len(srv.requests) == 3
+        drv.quit()
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("change", ["fallback", "rewrite", "conflict"])
+def test_shift_tab_keeps_draft_if_the_pinned_command_changes(tmp_path, isolated_home, change):
+    project = tmp_path / "project"
+    personal = isolated_home / "commands" / "explain.md"
+    local = project / ".freehand" / "commands" / "explain.md"
+    body = "---\nshortcut: shift-tab\n---\nExplain $ARGUMENTS"
+    for command in (personal, local):
+        command.parent.mkdir(parents=True)
+        command.write_text(body)
+    session.set_trust(project, True)
+    srv, drv = started(project, [[say("ok")]])
+    try:
+        prompt = drv.app.prompt
+        drv.send("draft\x1b[Z")
+        wait_until(lambda: prompt.pinned is not None, what="pin")
+        assert prompt.pinned["path"] == str(local)
+        if change == "fallback":
+            local.unlink()  # Even an identical personal file is not the selected project file.
+        elif change == "rewrite":
+            local.write_text(body + " differently")
+        else:
+            local.with_name("other.md").write_text(body)
+        drv.send("\r")
+        wait_until(lambda: "Shortcut changed" in prompt.flash_text, what="shortcut warning")
+        assert prompt.buffer.text == "draft" and not srv.requests
+        drv.send("\x1b[Z")
+        wait_until(lambda: prompt.pinned is None, what="unpin")
+        drv.turn("")
+        assert "draft" in json.dumps(srv.requests[0]["input"])
+        assert "Explain draft" not in json.dumps(srv.requests[0]["input"])
+        drv.quit()
+    finally:
+        srv.close()

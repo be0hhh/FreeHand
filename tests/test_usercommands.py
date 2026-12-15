@@ -51,3 +51,57 @@ def test_run_headless_uses_session_workdir_for_hooks_renderer_and_commands(tmp_p
     assert rc == 0 and summary == "ok"
     assert seen["hook_cwd"] == project
     assert seen["submitted"] == "Say hello to world"
+
+
+def test_shortcut_respects_trust_and_never_chooses_between_conflicting_files(tmp_path, isolated_home):
+    from types import SimpleNamespace
+    project = tmp_path / "project"
+    commands = project / ".freehand" / "commands"
+    commands.mkdir(parents=True)
+    body = "---\nshortcut: shift-tab\n---\nExplain $ARGUMENTS"
+    (commands / "explain.md").write_text(body)
+    (commands / "clear.md").write_text(body)  # /clear is already an alias for /new
+    app = SimpleNamespace(cwd=project, trusted=lambda: False)
+    assert ui.Interactive.shortcut(app) is None
+    app.trusted = lambda: True
+    assert ui.Interactive.shortcut(app)["name"] == "explain"
+    (commands / "another.md").write_text(body)
+    assert ui.Interactive.shortcut(app) is None
+
+
+def test_shortcut_on_cli_resume_uses_the_session_folder_not_the_launch_folder(tmp_path, monkeypatch):
+    launch, saved = tmp_path / "launch", tmp_path / "saved"
+    for folder in (launch, saved):
+        commands = folder / ".freehand" / "commands"
+        commands.mkdir(parents=True)
+        (commands / "explain.md").write_text("---\nshortcut: shift-tab\n---\n" + folder.name)
+    session.set_trust(saved, True)
+    d = session.create(saved, interactive=True)
+    attached = []
+    monkeypatch.setattr(hooks, "attach", lambda ag, sdir, wd: attached.append(wd))
+    app = ui.Interactive(d, launch, console=Console(file=io.StringIO()))
+    assert app.cwd == saved and attached == [saved]
+    assert app.shortcut()["path"] == str(saved / ".freehand" / "commands" / "explain.md")
+    saved.rename(tmp_path / "moved")
+    app = ui.Interactive(d, launch, console=Console(file=io.StringIO()))
+    assert app.cwd == saved and app.shortcut() is None
+
+
+def test_shortcut_resume_missing_trusted_folder_does_not_switch_chat(tmp_path, monkeypatch):
+    current, missing = tmp_path / "current", tmp_path / "gone"
+    commands = current / ".freehand" / "commands"
+    commands.mkdir(parents=True)
+    (commands / "explain.md").write_text("---\nshortcut: shift-tab\n---\nNot trusted")
+    missing.mkdir()
+    session.set_trust(missing, True)
+    other = session.create(missing, interactive=True)
+    missing.rmdir()
+    here = session.create(current, interactive=True)
+    buf = io.StringIO()
+    app = ui.Interactive(here, current, console=Console(file=buf))
+    monkeypatch.setattr(session, "all_sessions", lambda: [session.info(other)])
+    picks = iter([("all", None), 0])
+    monkeypatch.setattr(app, "select", lambda *a, **kw: next(picks))
+    app.resume()
+    assert "session folder is unavailable" in buf.getvalue()
+    assert app.dir == here and app.cwd == current and not app.trusted() and app.shortcut() is None
