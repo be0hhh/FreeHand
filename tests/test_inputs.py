@@ -217,6 +217,33 @@ def test_wsl_prefers_a_working_linux_reader_and_otherwise_tries_windows(monkeypa
     assert calls.count("powershell.exe") == (0 if result == "png" else 1)
 
 
+@pytest.mark.parametrize("source", ["xclip", "powershell.exe", None])
+def test_wsl_tries_xclip_before_powershell_when_wayland_times_out(monkeypatch, source):
+    monkeypatch.setattr(inputs.sys, "platform", "linux")
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    tools = ["wl-paste", "xclip"]
+    if source is not None:
+        tools.append("powershell.exe")
+    monkeypatch.setattr(inputs.shutil, "which", lambda name: name if name in tools else None)
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args[0])
+        if args[0] == "wl-paste":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        if args[0] == "xclip" and "TARGETS" in args:
+            return subprocess.CompletedProcess(args, 0, "image/png", "")
+        if args[0] == "xclip" and source != "xclip":
+            raise OSError("Display disconnected")
+        assert args[0] == source
+        return subprocess.CompletedProcess(args, 0, PNG, b"")
+
+    monkeypatch.setattr(inputs.subprocess, "run", run)
+    assert inputs.clipboard_image() == (PNG if source else None)
+    assert calls == ["wl-paste", "xclip", "xclip"] + (["powershell.exe"] if source == "powershell.exe" else [])
+
+
 @pytest.mark.skipif(os.name != "nt", reason="a native Windows path")
 @pytest.mark.parametrize("quote", ["", '"'])
 def test_a_native_windows_path_names_an_image(tmp_path, quote):
