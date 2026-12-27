@@ -14,7 +14,8 @@ _SYMBOLS = {
 }
 _SCRIPTS = {
     "^": dict(zip("0123456789+-=()in", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿ", strict=True)),
-    "_": dict(zip("0123456789+-=()aehijklmnoprstuvx", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ", strict=True)),
+    # Terminal font coverage varies for subscript letters; keep only the common summation index.
+    "_": dict(zip("0123456789+-=()i", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ᵢ", strict=True)),
 }
 _TOKEN = re.compile(r"\\[a-zA-Z]+|[_^](?:\{[^{}]+\}|[a-zA-Z0-9])|.")
 
@@ -69,7 +70,11 @@ def display_lines(lines: list[str]) -> Iterator[tuple[int, int, str]]:
                 yield first, first + 1, line
                 return
         source = "\n".join(lines[first:i]).strip()
-        if "`" in source or (close in source[2:] and not source.endswith(close)):
-            continue
         complete = len(source) > 4 and source.endswith(close)
+        body = source[2:-2] if complete else source[2:]
+        if "`" in source or any(marker in body for marker in ("$$", r"\[", r"\]")):
+            continue
+        # Escaped brackets are ordinary Markdown unless there is evidence of math inside.
+        if close == r"\]" and not re.search(r"\\[a-zA-Z]|[_^](?:\{|\d|[a-zA-Z]\b)|\w\s*[=+]\s*\w", body):
+            continue
         yield first, i, _render(source) if complete else source

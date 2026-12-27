@@ -45,8 +45,8 @@ from freehand import (__version__, attachments, brand, cli, connections, export,
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
-from freehand.terminal_math import display_lines
 from freehand.terminal_theme import TerminalTheme
+from freehand.terminal_math import display_lines
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")      # offered for a model whose levels are not known
 # the commands as /help groups them; the `/` menu lists them in this order
@@ -384,13 +384,18 @@ class Md(Markdown):
     elements = {**Markdown.elements, "heading_open": _Heading, "fence": _CodeBlock, "code_block": _CodeBlock,
                 "list_item_open": _ListItem, "table_open": _Table, "hr": _Rule}
 
+    @classmethod
+    def reply(cls, text: str, code_theme: Any) -> Md:
+        md = cls(text, code_theme)
+        if "$$" in text or r"\[" in text:
+            for previous, token in zip(md.parsed, md.parsed[1:]):
+                if previous.type == "paragraph_open" and not previous.level and token.type == "inline":
+                    _math_lines(token)
+        return md
+
     def __init__(self, text: str, code_theme: Any = "ansi_dark") -> None:
         # show links as text and address: terminal hyperlinks (OSC 8) came out of the full screen as "8;id=…;https://…"
         super().__init__(clean(text), code_theme=code_theme, hyperlinks=False)
-        if "$$" in text or r"\[" in text:
-            for previous, token in zip(self.parsed, self.parsed[1:]):
-                if previous.type == "paragraph_open" and not previous.level and token.type == "inline":
-                    _math_lines(token)
 
 
 class Deferred:
@@ -801,7 +806,8 @@ class Renderer:
             mark = Text(BRANCH, style="rule")
             if mark_style:
                 mark.append("✓ ", style=mark_style)
-        self.c.print(Deferred(lambda: gutter(self.c, mark, Md(text, self.syntax), rest)), no_wrap=True, crop=False)
+        reply = Deferred(lambda: gutter(self.c, mark, Md.reply(text, self.syntax), rest))
+        self.c.print(reply, no_wrap=True, crop=False)
         self.last_kind = "reply"
 
     def write(self, text: str, kind: str) -> None:

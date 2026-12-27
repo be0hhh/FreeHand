@@ -231,6 +231,7 @@ def test_display_math_symbols_and_scripts(source, expected):
 @pytest.mark.parametrize("source", [
     r"$$x^2 + \frac{a}{b}$$", r"\[\beta_i + \unknown{x_y}\]", r"\[x^{2k}\]", r"$$x_i^2 + y_{q}$$",
     r"\[\text{**label**} + x^2\]", r"$$x^2^3$$", r"$$x^2 + y^{3$$", r"$$x^2 +", r"\[x^2",
+    r"$$x_j^2 + x_k^2$$",
     r"$5 and $10", r"$$100$$", r"$x^2$", r"Inline $$x^2$$.", r"$$x^2$$ in prose",
 ])
 def test_display_math_keeps_unsupported_incomplete_and_inline_source(source):
@@ -238,6 +239,20 @@ def test_display_math_keeps_unsupported_incomplete_and_inline_source(source):
     r.write(source, "text")
     r.close_line()
     assert buf.getvalue().splitlines() == [" ├─ " + source]
+
+
+@pytest.mark.parametrize("source, expected", [
+    (r"\[label\]", "[label]"),
+    (r"\[**note**\]", "[note]"),
+    (r"\[unfinished **note**", "[unfinished note"),
+    (r"$$x^2$$ **and** $$y^2$$", "$$x^2$$ and $$y^2$$"),
+    (r"\[x^2\] **and** \[y^2\]", "[x^2] and [y^2]"),
+])
+def test_display_math_leaves_ordinary_markdown_in_the_paragraph(source, expected):
+    r, buf = renderer(live=True)
+    r.write(f"Before\n{source}\nAfter", "text")
+    r.close_line()
+    assert buf.getvalue().splitlines() == [f" ├─ Before {expected} After"]
 
 
 def test_display_math_does_not_render_a_cut_short_block():
