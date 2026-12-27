@@ -32,6 +32,7 @@ def test_resume_only_reads_visible_histories_and_details(tmp_path, monkeypatch):
         tui.picker_body("Resume", rows, shown, 0, 100)
     assert len(reads) == 2 * tui.PICKER_ROWS
     assert [p.parent for p in reads if p.name == "transcript.json"] == sessions[:-tui.PICKER_ROWS - 1:-1]
+    assert [p.parent.parent for p in reads if p.name == "meta.json"] == sessions[:-tui.PICKER_ROWS - 1:-1]
     assert "8 calls" in rows[0][1] and "$1.25" in rows[0][1]
     tui.picker_body("Resume", rows, shown, shown[-1], 100, height=5)
     assert rows[-1][0] == "entry 0"
@@ -63,3 +64,29 @@ def test_untitled_row_can_be_renamed_before_drawing_without_rereading(tmp_path, 
     assert ui.session_rows(found)[0][0] == "(no title)"
     assert ui._session_title(found[0]) == ""
     assert calls == [saved]
+
+
+def test_resume_details_stay_in_one_column_across_pages():
+    rows = tui.LazyRows(2 * tui.PICKER_ROWS, lambda i: ("A" if i < tui.PICKER_ROWS else "Longer title", "1 call"))
+    shown = list(range(len(rows)))
+
+    def column(at):
+        body = tui.picker_body("Resume", rows, shown, at, 80)
+        lines = "".join(text for _, text in body).splitlines()
+        return next(line.index("1 call") for line in lines if "1 call" in line)
+
+    assert column(0) == column(shown[-1])
+
+
+def test_startup_picker_ignores_a_session_trashed_before_drawing(tmp_path, monkeypatch):
+    saved = session.create(tmp_path, interactive=True)
+    (saved / "messages.json").write_text('[{"time": 1}]')
+
+    def pick(title, rows, **kwargs):
+        session.trash(saved)
+        assert rows[0][0] == "(no title)"
+        return 0
+
+    monkeypatch.setattr(cli, "startup_select", pick)
+    assert cli.pick_session(tmp_path, None, latest=False) is None
+    assert not saved.exists()
