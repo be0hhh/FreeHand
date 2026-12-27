@@ -1,6 +1,7 @@
 """@file completion, image paths in messages, and !command."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 
@@ -10,6 +11,9 @@ from prompt_toolkit.document import Document
 from fakes import FakeResponses, say
 from freehand import inputs, session
 from repl_driver import Driver, wait_until
+
+# A backslash is part of a file's name on POSIX and always a separator on Windows; WSL is Linux.
+posix_names = pytest.mark.skipif(os.name == "nt", reason="needs a backslash in a file name, or stands in for WSL")
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 
@@ -45,6 +49,77 @@ def test_file_index_outside_git_skips_hidden_and_dependency_dirs(tmp_path):
     assert inputs.FileIndex(tmp_path).list() == ["notes.md"]
 
 
+def test_project_file_index_refreshes_when_additional_folders_change(tmp_path):
+    workspace, reference = tmp_path / "workspace", tmp_path / "reference folder"
+    workspace.mkdir()
+    reference.mkdir()
+    (workspace / "notes.md").write_text("")
+    (reference / "notes.md").write_text("")
+    (reference / "examples").mkdir()
+    (reference / "examples" / "sample.py").write_text("")
+    (reference / ".hidden").mkdir()
+    (reference / ".hidden" / "secret.py").write_text("")
+    index = inputs.FileIndex(workspace, project=workspace)
+    assert index.list() == ["notes.md"]
+    assert session.set_additional_directory(workspace, workspace, "../reference folder") == [reference.resolve()]
+    assert session.set_additional_directory(workspace, workspace, str(reference)) == [reference.resolve()]
+    assert set(index.matches("notes")) == {"notes.md", (reference / "notes.md").as_posix()}
+    assert (reference / "examples").as_posix() + "/" in index.matches("examples")
+    assert index.matches("secret.py") == []
+    assert not any(p == tmp_path.as_posix() + "/" for p in index.dirs)
+    assert inputs.FileIndex(reference, project=reference).matches("notes") == ["notes.md"]
+    session.set_additional_directory(workspace, workspace, str(reference / "examples"))
+    assert index.list().count((reference / "examples" / "sample.py").as_posix()) == 1
+    session.set_additional_directory(workspace, workspace, str(reference / "examples"), remove=True)
+    reference.rename(reference.with_name("moved"))
+    assert index.list() == ["notes.md"]
+    assert session.set_additional_directory(workspace, workspace, str(reference), remove=True) == []
+    assert index.list() == ["notes.md"]
+
+
+def test_removing_a_replaced_directory_keeps_the_links_registered_target(tmp_path):
+    workspace, first, second = (tmp_path / name for name in ("workspace", "first", "second"))
+    for path in (workspace, first, second):
+        path.mkdir()
+    for path in (first, second):
+        session.set_additional_directory(workspace, workspace, str(path))
+    first.rmdir()
+    try:
+        first.symlink_to(second, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create directory symlinks: {exc}")
+    # Removing a stale entry must not also remove the folder it now points to.
+    assert session.set_additional_directory(workspace, workspace, "../first", remove=True) == [second.resolve()]
+    assert session.additional_directories(workspace) == [second.resolve()]
+
+
+def test_terminal_add_dir_and_remove_dir_update_file_completion(tmp_path):
+    workspace, reference = tmp_path / "workspace", tmp_path / "reference"
+    workspace.mkdir()
+    reference.mkdir()
+    (reference / "extra.txt").write_text("")
+    srv = FakeResponses([])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(workspace, interactive=True), workspace)
+        try:
+            assert drv.app.prompt._suggest("@extra") == []
+            drv.send("/add-dir ../reference\r")
+            wait_until(lambda: session.additional_directories(workspace) == [reference.resolve()], what="added folder")
+            drv.wait_idle()
+            assert drv.app.prompt._suggest("@extra")[0][1] == (reference / "extra.txt").as_posix()
+            assert drv.app.cwd == workspace
+            drv.send("/remove-dir ../reference\r")
+            wait_until(lambda: not session.additional_directories(workspace), what="removed folder")
+            drv.wait_idle()
+            assert drv.app.prompt._suggest("@extra") == []
+        finally:
+            drv.quit()
+        assert not srv.requests
+    finally:
+        srv.close()
+
+
 def test_images_named_in_a_message_are_found_however_they_are_written(tmp_path):
     (tmp_path / "Screen Shot.png").write_bytes(PNG)
     (tmp_path / "pics").mkdir()
@@ -70,17 +145,23 @@ def test_a_macos_screenshot_name_with_its_narrow_no_break_space_is_found(tmp_pat
 
 
 @pytest.mark.parametrize("result", ["png", "text", "empty", "oversized", "exit", "timeout", "no interop"])
-def test_wsl_clipboard_without_linux_readers(monkeypatch, result):
-    monkeypatch.setattr(inputs.sys, "platform", "linux")
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_windows_clipboard_on_native_windows_and_wsl_without_linux_readers(monkeypatch, platform, result):
+    monkeypatch.setattr(inputs.sys, "platform", platform)
     monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
     monkeypatch.setattr(inputs.shutil, "which", lambda name: name if name == "powershell.exe" else None)
     monkeypatch.setattr(inputs.attachments, "INPUT_MAX", len(PNG))
 
     def run(args, **kwargs):
-        assert args[:-1] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command"]
+        shell = "powershell" if platform == "win32" else "powershell.exe"
+        assert args[:-1] == [shell, "-NoProfile", "-NonInteractive", "-STA", "-Command"]
         assert "Clipboard]::GetImage()" in args[-1] and "OpenStandardOutput()" in args[-1]
-        assert kwargs == {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 5}
+        if platform == "win32":
+            assert kwargs == {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 15,
+                              "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        else:
+            assert kwargs == {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 5}
         if result == "timeout":
             raise subprocess.TimeoutExpired(args, kwargs["timeout"])
         if result == "no interop":
@@ -92,11 +173,11 @@ def test_wsl_clipboard_without_linux_readers(monkeypatch, result):
     assert inputs.clipboard_image() == (PNG if result == "png" else None)
 
 
-@pytest.mark.parametrize("wsl, reader", [(False, None), (True, "wl-paste"), (True, "xclip")])
-def test_no_windows_clipboard_outside_wsl_or_with_a_linux_reader(monkeypatch, wsl, reader):
+@pytest.mark.parametrize("reader", [None, "wl-paste", "xclip"])
+def test_no_windows_clipboard_on_regular_linux(monkeypatch, reader):
     monkeypatch.setattr(inputs.sys, "platform", "linux")
     monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
-    monkeypatch.setenv("WSL_INTEROP", "/mock" if wsl else "")
+    monkeypatch.delenv("WSL_INTEROP", raising=False)
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
     monkeypatch.setattr(inputs.shutil, "which", lambda name: name if name in (reader, "powershell.exe") else None)
 
@@ -106,6 +187,48 @@ def test_no_windows_clipboard_outside_wsl_or_with_a_linux_reader(monkeypatch, ws
 
     monkeypatch.setattr(inputs.subprocess, "run", run)
     assert inputs.clipboard_image() is None
+
+
+@pytest.mark.parametrize("reader", ["wl-paste", "xclip"])
+@pytest.mark.parametrize("result", ["png", "text", "empty", "invalid", "exit", "timeout"])
+def test_wsl_prefers_a_working_linux_reader_and_otherwise_tries_windows(monkeypatch, reader, result):
+    monkeypatch.setattr(inputs.sys, "platform", "linux")
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    monkeypatch.setenv("WSL_INTEROP", "/mock")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setattr(inputs.shutil, "which", lambda name: name if name in (reader, "powershell.exe") else None)
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args[0])
+        if args[0] == "powershell.exe":
+            return subprocess.CompletedProcess(args, 0, PNG, b"")
+        assert args[0] == reader
+        if result == "timeout":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        if "image/png" not in args:
+            return subprocess.CompletedProcess(args, 0, "text/plain" if result == "text" else "image/png", "")
+        data = {"empty": b"", "invalid": b"not a PNG"}.get(result, PNG)
+        return subprocess.CompletedProcess(args, 1 if result == "exit" else 0, data, b"")
+
+    monkeypatch.setattr(inputs.subprocess, "run", run)
+    assert inputs.clipboard_image() == PNG
+    assert calls[0] == reader
+    assert calls.count("powershell.exe") == (0 if result == "png" else 1)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a native Windows path")
+@pytest.mark.parametrize("quote", ["", '"'])
+def test_a_native_windows_path_names_an_image(tmp_path, quote):
+    (tmp_path / "Pictures").mkdir()
+    path = tmp_path / "Pictures" / "shot.png"
+    path.write_bytes(PNG)
+    assert "\\" in str(path)
+    spelling = quote + str(path) + quote
+    images, problems = inputs.find_images(f"what is in {spelling}?", tmp_path)
+    assert [p for p, _ in images] == [path] and problems == []
+    assert inputs.image_path(spelling, tmp_path) == path
+    assert inputs.image_path(r"Pictures\shot.png", tmp_path) == path     # relative, as Explorer's address bar shows
 
 
 @pytest.fixture
@@ -220,6 +343,7 @@ def test_windows_paths_are_not_converted_outside_linux(tmp_path, monkeypatch):
     assert inputs.image_path(r"C:\Pictures\shot.png", tmp_path) is None
 
 
+@posix_names
 @pytest.mark.parametrize("raw", [r"literal\name.png", r"Screen\ Shot.png", r"C:\Pictures\shot.png"])
 @pytest.mark.parametrize("quote", ["", "'", '"'])
 def test_literal_image_paths_take_priority_over_shell_unescaping(tmp_path, monkeypatch, raw, quote):
@@ -244,6 +368,7 @@ def test_posix_image_paths_still_resolve_in_both_entry_points(tmp_path, monkeypa
     path = tmp_path / "Screen Shot.png"
     path.write_bytes(PNG)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))     # what ~ is on Windows
     images, problems = inputs.find_images(f"look at {spelling}?", tmp_path)
     assert [p for p, _ in images] == [path] and problems == []
     assert inputs.image_path(spelling, tmp_path) == path
@@ -257,6 +382,7 @@ def test_converted_windows_images_still_get_attachment_validation(tmp_path, wsl_
     assert images == [] and problems == [f"{path} was not attached ({reason})"]
 
 
+@posix_names
 @pytest.mark.parametrize("pasted", [False, True])
 def test_a_windows_image_path_reaches_the_model_as_an_image(tmp_path, wsl_image, pasted):
     srv = FakeResponses([[say("A screenshot.")]])
@@ -309,3 +435,88 @@ def test_an_image_path_in_a_message_is_attached(tmp_path):
     parts = srv.requests[0]["input"][-1]["content"]
     assert parts[0]["text"].endswith("what is in shot.png?") and parts[1]["type"] == "input_image"
     assert "shot.png·40bytes" in re.sub(r"\s", "", drv.out)              # long paths wrap; under 1 KB in bytes
+
+
+def test_menu_in_the_middle_of_a_message_offers_skills_only(tmp_path):
+    from freehand import tui
+    area = tui.InputArea.__new__(tui.InputArea)
+    area.commands = {"/model": "m", "/deploy": "ship"}
+    area.skills = ["/deploy", "/debug"]
+    area.files = None
+    assert [m[0] for m in area._suggest("run /de")] == ["/deploy", "/debug"]
+    assert [m[0] for m in area._suggest("use /deploy then /de")] == ["/debug"]
+    assert area._suggest("run /mo") == []
+    assert [m[0] for m in area._suggest("/mo")] == ["/model"]
+    assert [m[0] for m in area._suggest("/deploy then /de")] == ["/debug"]
+    assert area._suggest("example `run /de") == []
+    assert area._suggest("example\n```sh\nrun /de") == []
+    assert [m[0] for m in area._suggest("`run /deploy` then /de")] == ["/deploy", "/debug"]
+
+
+def test_enter_completes_an_inline_skill_without_sending_the_message(tmp_path, isolated_home):
+    skill = isolated_home / "skills" / "deploy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: deploy\ndescription: ship it\n---\nSteps\n")
+    srv = FakeResponses([[say("Done.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        drv.send("Please /dep")
+        area = drv.app.prompt
+        wait_until(area.menu_visible)
+        drv.send("\r")
+        wait_until(lambda: drv.app.turns_started or area.buffer.text == "Please /deploy ")
+        assert not drv.app.turns_started and not srv.requests
+        drv.turn("staging")
+        text = srv.requests[0]["input"][-1]["content"][0]["text"]
+        assert "Please /deploy staging" in text and text.count("Use the `deploy` skill") == 1
+        drv.quit()
+    finally:
+        srv.close()
+
+
+def test_find_images_scales_linearly_on_large_unbroken_pastes(tmp_path):
+    import time
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(PNG)
+    cases = [
+        ("x" * 25000, []),
+        ("x" * 25000 + " shot.png", [shot]),
+        ("x" * 25000 + ".png" * 200 + " shot.png", [shot]),
+        ("a" * 25000 + ".png'" * 200 + " 'shot.png'", [shot]),
+        (r"\'" * 25000 + " shot.png", [shot]),
+        ("\\\\\\.pngx" * 3000 + " shot.png", [shot]),
+        ("\\" * 25000 + "\nshot.png", [shot]),
+        ("\\ " * 10000 + " shot.png", [shot]),
+    ]
+    start = time.monotonic()
+    for text, expected in cases:
+        images, problems = inputs.find_images(text, tmp_path)
+        assert [p for p, _ in images] == expected and problems == []
+    # Isolate scanner runtime for comma-delimited backslash parity runs (\\\.png yields UNC-like \\.png).
+    assert list(inputs._iter_image_candidates(r"\\\.png," * 2500)) == [(r"\\.png", True)] * 2500
+    assert time.monotonic() - start < 2.0
+
+
+def test_find_images_handles_multi_extension_and_apostrophe_edge_cases(tmp_path):
+    multi_quoted = tmp_path / "Screen Shot.png.jpg"
+    quoted_with_space_ext = tmp_path / "a.png (copy).png"
+    multi_unquoted = tmp_path / "chart.png.jpg"
+    simple = tmp_path / "a.png"
+    newline_in_quotes = tmp_path / "bar.png"
+    one = tmp_path / "one.png"
+    two = tmp_path / "two.jpg"
+    foo = tmp_path / "foo.png"
+    for p in (multi_quoted, quoted_with_space_ext, multi_unquoted, simple, newline_in_quotes, one, two, foo):
+        p.write_bytes(PNG)
+    text = (
+        "it's 'a.png', see 'Screen Shot.png.jpg', \"a.png (copy).png\", "
+        "\"draft ~no_such_user_54321.png final.png\", ~no_such_user_54321.png, "
+        r'foo\.png, one.png,\"two.jpg", and chart.png.jpg.' + ' "bar.png\n"'
+    )
+    images, problems = inputs.find_images(text, tmp_path)
+    assert [p for p, _ in images] == [
+        simple, multi_quoted, quoted_with_space_ext, one, two, multi_unquoted, newline_in_quotes,
+    ]
+    assert problems == []
+    assert inputs.find_images(r"foo\\ bar.png", tmp_path) == ([], [])
