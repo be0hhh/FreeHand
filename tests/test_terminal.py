@@ -640,6 +640,27 @@ def test_ps_while_running_is_read_only_and_shows_only_recent_first_lines(tmp_pat
     assert "stopped" in out.getvalue()[before:] and "running" not in out.getvalue()[before:]
 
 
+def test_ps_shows_command_once_while_its_result_is_being_parsed(tmp_path, monkeypatch):
+    out = io.StringIO()
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+                         console=Console(file=out, width=70))
+    args = {"command": "make test"}
+    app.renderer.tool_start("bash", args)
+    parse = ui.bash_parts
+
+    def inspect_during_completion(result):
+        app.command("/ps")
+        return parse(result)
+
+    monkeypatch.setattr(ui, "bash_parts", inspect_during_completion)
+    app.renderer.tool_end("bash", args, "[exit 0, 0.1s]")
+    assert out.getvalue().count("$ make test") == 1
+    before = out.tell()
+    app.command("/ps")
+    view = out.getvalue()[before:]
+    assert view.count("$ make test") == 1 and "0.1s" in view and "running" not in view
+
+
 def test_ps_replays_once_and_drops_another_sessions_commands(tmp_path, monkeypatch):
     app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
                          console=Console(file=io.StringIO(), width=60))

@@ -659,6 +659,7 @@ class Renderer:
         self.phase: str | None = None        # thinking | writing | tool, for the live activity line
         self.phase_t0 = 0.0
         self.tool: tuple[str, dict[str, Any]] | None = None
+        self.bash_lock = threading.RLock()  # /ps reads the running call and history as one snapshot.
         self.recent_bash: deque[tuple[str, str]] = deque(maxlen=10)
         self.title: str | None = None        # the reasoning step under way, shown in the activity line until it ends
         self.last_output: tuple[Any, str] | None = None
@@ -752,9 +753,10 @@ class Renderer:
     def close_turn(self, text: Text) -> None:
         """End the thread with its closing branch: the turn's receipt, or what went wrong."""
         self.close_line()
-        if self.tool and self.tool[0] == "bash":  # Esc or an error can end a turn without a tool_end.
-            self.remember_bash(self.tool[1], "stopped")
-            self.tool, self.tool_file = None, None
+        with self.bash_lock:
+            if self.tool and self.tool[0] == "bash":  # Esc or an error can end a turn without a tool_end.
+                self.remember_bash(self.tool[1], "stopped")
+                self.tool, self.tool_file = None, None
         self.gap("done")
         self.c.print(Deferred(lambda: gutter(self.c, Text(CLOSE, style="rule"), text)), no_wrap=True, crop=False)
         self.in_turn = False
@@ -1063,7 +1065,8 @@ class Renderer:
 
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self.close_line()
-        self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
+        with self.bash_lock:
+            self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
         if name == "request_user_input":
             self.end_group()
             return
@@ -1100,11 +1103,13 @@ class Renderer:
 
     def tool_end(self, name: str, args: dict[str, Any], result: str) -> None:
         self.spinner.stop()
-        self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
-        self.tool_file, self.heard = None, True
         if name == "bash":
             body, ok, status = bash_parts(result)
-            self.remember_bash(args, status)
+        with self.bash_lock:
+            self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
+            self.tool_file, self.heard = None, True
+            if name == "bash":
+                self.remember_bash(args, status)
         if name == "request_user_input":
             status, detail = questions.receipt(result)
             if status != "Asked":
@@ -3071,8 +3076,9 @@ class Interactive:
     def show_commands(self) -> None:
         """A snapshot of Bash calls, not a process table: a detached command can outlive its shell."""
         r = self.renderer
-        tool, started = r.tool, r.phase_t0
-        rows = list(r.recent_bash)
+        with r.bash_lock:
+            tool, started = r.tool, r.phase_t0
+            rows = list(r.recent_bash)
         if tool and tool[0] == "bash":
             elapsed = tui.duration(time.time() - started)
             rows.insert(0, (f"running · {elapsed}", clean(tool[1].get("command", "")).partition("\n")[0]))
