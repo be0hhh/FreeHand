@@ -2,6 +2,7 @@
 area at narrow widths, signing in from inside a session, and /mcp, /diff, /copy, /help and /status."""
 from __future__ import annotations
 
+import os
 import io
 import json
 import stat
@@ -369,7 +370,8 @@ def test_a_first_start_without_credentials_offers_the_ways_to_sign_in_and_takes_
     drv.send("sk-ant-never-shown\r")
     drv.back()
     assert providers.api_key("ANTHROPIC_API_KEY") == "sk-ant-never-shown"
-    assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
+    if os.name != "nt":  # no mode bits on Windows: the profile directory keeps it private
+        assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
     assert "Anthropic API key saved in" in drv.out and "New sessions use Anthropic" in drv.out
     cfg = drv.app.agent.cfg                                       # the session that had no key gave way to one that has
     assert cfg["provider"] == "anthropic" and session.credentials_problem(cfg) is None
@@ -650,6 +652,47 @@ def test_ps_replays_once_and_drops_another_sessions_commands(tmp_path, monkeypat
     assert not app.renderer.recent_bash
 
 
+def test_ps_includes_commands_before_the_visible_turn_on_resume(tmp_path, monkeypatch):
+    out = io.StringIO()
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+                         console=Console(file=out, width=80))
+    log = app.agent.journal
+    log("user", text="Earlier")
+    log("tool_call", tool="bash", args=json.dumps({"command": "make test\necho next"}))
+    log("tool_result", tool="bash", exit_code=2, duration_s=1.5)
+    log("assistant", text="Done")
+    log("user", text="Next")
+    log("tool_call", tool="bash", args=json.dumps({"command": "pwd"}))
+    log("tool_result", tool="bash", exit_code=0, duration_s=0.1)
+    monkeypatch.setattr(ui, "REPLAY_STEPS", 4)  # the visible window starts partway through the earlier turn
+    app.replay(resumed=False)
+    assert "make test" not in out.getvalue()
+    expected = [("0.1s", "pwd"), ("exit 2 · 1.5s", "make test")]
+    assert list(app.renderer.recent_bash) == expected
+    app.replay(resumed=False, every=True)
+    assert list(app.renderer.recent_bash) == expected
+
+
+def test_ps_keeps_only_surviving_commands_after_inline_rewind(tmp_path):
+    out = io.StringIO()
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+                         console=Console(file=out, width=80))
+    log = app.agent.journal
+    log("user", text="First")
+    log("tool_call", tool="bash", args=json.dumps({"command": "sleep 9"}))
+    log("interrupt")
+    log("user", text="Second")
+    log("tool_call", tool="bash", args=json.dumps({"command": "pwd"}))
+    log("tool_result", tool="bash", exit_code=0, duration_s=0.1)
+    app.replay(resumed=False)
+    assert len(app.renderer.recent_bash) == 2
+    before = out.tell()
+    log("rewind", users=1)
+    app.redraw_conversation()
+    assert out.tell() == before
+    assert list(app.renderer.recent_bash) == [("stopped", "sleep 9")]
+
+
 def test_status_names_the_credentials_and_counts_mcp_servers_and_skills(tmp_path, isolated_home, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-the-environment")
@@ -683,7 +726,8 @@ def test_mcp_lists_the_servers_and_the_tools_of_the_one_picked(tmp_path, monkeyp
     drv.send("\r")
     said(drv, "files · ")
     said(drv, "fail  Always fails.")
-    assert "· 2 tools" in drv.out and "echo  Say it back." in drv.out and "Second line." not in drv.out
+    assert "· 2 tools" in " ".join(drv.out.split())                     # a long path to the script wraps the line
+    assert "echo  Say it back." in drv.out and "Second line." not in drv.out
     drv.back()
     drv.send("/mcp gone\r")
     said(drv, "gone: could not start")
