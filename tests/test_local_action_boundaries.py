@@ -268,14 +268,18 @@ def test_undo_refuses_when_a_folder_became_a_link_out_of_the_work_tree(tmp_path,
     (work / "sub" / "victim.txt").rename(work / "victim-moved.txt")
     (work / "sub" / "added.txt").unlink()
     (work / "sub").rmdir()
+    if scheduled_for_removal:
+        # Record the deletions first: snapshot staging refuses to read the old child paths through a link.
+        assert snaps.checkpoint("removed folder")
     (work / "sub").symlink_to(outside, target_is_directory=True)
     if scheduled_for_removal:
         end = snaps.checkpoint("end with link")
-        assert ("A", "sub") in snaps.changes_since(commit, end)
+        assert end and ("A", "sub") in snaps.changes_since(commit, end)
         snaps.finish(commit, end)
         snaps._save([e for e in snaps.entries() if e["commit"] == commit])
     entries = snaps.entries()
-    with pytest.raises(SnapshotError, match="reached through a link"):
+    reason = "Cannot restore files: .*reached through a link" if scheduled_for_removal else "reached through a link"
+    with pytest.raises(SnapshotError, match=reason):
         snaps.undo(force=True) if how == "undo" else snaps.restore_to(commit, force=True)
     assert (outside / "victim.txt").read_text() == "outside data\n"
     assert (work / "sub").is_symlink()
@@ -320,7 +324,7 @@ def test_junctions_behave_like_directory_links_during_undo_and_cleanup(tmp_path)
             junction.rmdir()
 
 
-@pytest.mark.parametrize("action", ["undo", "rewind", "restore"])
+@pytest.mark.parametrize("action", ["undo", "rewind", "restore", "selected"])
 def test_restore_directory_replaced_by_a_regular_file(tmp_path, action):
     work, session = tmp_path / "work", tmp_path / "session"
     session.mkdir()
@@ -342,8 +346,14 @@ def test_restore_directory_replaced_by_a_regular_file(tmp_path, action):
     if action == "undo":
         snaps.undo()
     elif action == "rewind":
-        assert snaps.preview_restore_to(commit) and folder.read_text() == "replacement"
-        snaps.restore_to(commit)
+        expected = [("A", "sub"), ("D", "sub/old.txt")]
+        assert [(f["status"], f["path"]) for f in snaps.preview_restore_to(commit)] == expected
+        assert folder.read_text() == "replacement"
+        assert snaps.restore_to(commit) == expected
+    elif action == "selected":
+        (work / "other.txt").write_text("keep")
+        snaps.restore_paths(commit, ["sub/old.txt", "sub"])
+        assert (work / "other.txt").read_text() == "keep"
     else:
         snaps.restore(commit)
     assert child.read_text() == "original"

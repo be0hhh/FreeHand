@@ -14,12 +14,13 @@ import subprocess
 import threading
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
 from freehand import modelmetadata, safepath
 from freehand.runtime import auth, imagefiles, osutil, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
+from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, supports_persistent
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -42,7 +43,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "send_reasoning", "image_max_bytes",
+                 "request_user_input", "next_question", "send_reasoning", "image_max_bytes",
                  "context_window", "max_output_tokens", "model_options", "service_tier",
                  "cache_keepalive_s", "cache_keepalive_max")
 RETRY_BUDGET_S = None
@@ -122,6 +123,7 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
                    "gpt-5.6-sol": 272000, "gpt-5.6-terra": 272000, "gpt-5.6-luna": 272000,
                    # Anthropic documented model context windows, 2026-11
                    "claude-fable-5-2": 1000000, "claude-fable-5-1": 1000000, "claude-fable-5": 1000000,
+                   "claude-mythos-5-2": 1000000,
                    "claude-opus-5-5": 1000000,
                    "claude-opus-5": 1000000, "claude-opus-4-8": 1000000, "claude-opus-4-7": 1000000,
                    "claude-opus-4-6": 1000000, "claude-sonnet-4-6": 1000000, "claude-sonnet-5-5": 1000000,
@@ -160,7 +162,7 @@ def read_settings() -> dict[str, Any]:
     that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
     path = settings_path()
     try:
-        text = path.read_text(encoding="utf-8")
+        text = osutil.read_text(path)
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
@@ -190,6 +192,26 @@ def load_settings() -> dict[str, Any]:
         return {}
 
 
+CONVERSATION_DEFAULTS = {"progress_updates": True, "request_user_input": True, "next_question": False}
+
+
+def apply_conversation_settings(agent: Agent) -> bool:
+    """Overlay preferences between interactive turns without rewriting any session's config.json."""
+    try:
+        settings = read_settings()
+    except SettingsError:
+        return False  # Keep the last good choices while the user repairs the file.
+    changes = {}
+    for key, default in CONVERSATION_DEFAULTS.items():
+        value = settings.get(key, default)
+        if type(value) is bool and agent.cfg.get(key) is not value:
+            changes[key] = value
+    agent.cfg.update(changes)
+    if "progress_updates" in changes or "request_user_input" in changes:
+        agent.load_prompt()
+    return bool(changes)
+
+
 def gateway() -> dict[str, Any] | None:
     """The "gateway" setting: one service that serves GPT through the Responses API and Claude through the Messages
     API with one key (such as LiteLLM), e.g. {"api_base": "http://127.0.0.1:4000/v1", "api_key_env": "..."}.
@@ -198,19 +220,49 @@ def gateway() -> dict[str, Any] | None:
     return gw if isinstance(gw, dict) and gw.get("api_base") else None
 
 
+def validate_model_providers(rules: Any) -> None:
+    if not isinstance(rules, dict) or not all(
+        isinstance(pattern, str) and 0 < len(pattern) <= 1000 and pattern.strip() == pattern
+        and "*" not in pattern[:-1] and provider in (providers.RESPONSES, providers.CHAT, providers.ANTHROPIC)
+        for pattern, provider in rules.items()
+    ):
+        raise SettingsError("gateway.model_providers must map model IDs or prefixes ending in * to "
+                            "openai-responses, openai-chat or anthropic.")
+
+
+# A gateway can prefix a model with a deployment name. Match whole family names, including versions like Qwen3.
+_GATEWAY_CHAT_FAMILY = re.compile(
+    r"(?:^|[-._])(?:deepseek|kimi|moonshot|qwen|qwq|glm|chatglm|minimax|grok|gpt-oss|llama|gemma|phi|"
+    r"mistral|mixtral|codestral|devstral|ministral|pixtral)(?=$|[-._:]|[0-9])", re.I)
+
+
+def gateway_provider(model: str, gw: dict[str, Any]) -> str:
+    """Match the picker ID before account pinning. JSON key order must not decide between overlapping prefixes."""
+    rules = gw.get("model_providers", {})
+    validate_model_providers(rules)
+    if model in rules:
+        return rules[model]
+    prefixes = (key for key in rules if key.endswith("*") and model.startswith(key[:-1]))
+    match = max(prefixes, key=len, default=None)
+    if match is not None:
+        return rules[match]
+    # Keep the original Claude and Gemini routes. For other families ignore the namespace and pinned account.
+    if "claude-" in model.lower():
+        return providers.ANTHROPIC
+    slug = model.split("@", 1)[0].rsplit("/", 1)[-1]
+    if "gemini-" in model.lower() or _GATEWAY_CHAT_FAMILY.search(slug):
+        return providers.CHAT
+    return providers.RESPONSES
+
+
 def gateway_route(model: str, gw: dict[str, Any]) -> dict[str, Any]:
-    """Provider settings for *model* through the gateway: Claude models (a name containing "claude-") take the
-    Messages API at the base without /v1 (the SDK adds it), or at gw["anthropic_api_base"]; Gemini models (a name
-    containing "gemini-") Chat Completions at the base, since some gateways serve them only there; the rest the
-    Responses API. gw["accounts"] (prefix -> account) goes along: the runtime pins those models to that account."""
+    """Keep the gateway key and account pins across protocols. The Anthropic SDK adds /v1 itself."""
+    provider = gateway_provider(model, gw)
     base = str(gw["api_base"]).rstrip("/")
-    route = {"api_key_env": gw.get("api_key_env"), "auth": "api_key", "accounts": gw.get("accounts")}
-    if "claude-" in model:
-        return {"provider": providers.ANTHROPIC, **route,
-                "api_base": gw.get("anthropic_api_base") or (base[:-3] if base.endswith("/v1") else base)}
-    if "gemini-" in model:
-        return {"provider": providers.CHAT, "api_base": base, **route}
-    return {"provider": providers.RESPONSES, "api_base": base, **route}
+    if provider == providers.ANTHROPIC:
+        base = gw.get("anthropic_api_base") or base.removesuffix("/v1")
+    return {"provider": provider, "api_base": base, "api_key_env": gw.get("api_key_env"),
+            "auth": "api_key", "accounts": gw.get("accounts")}
 
 
 @contextlib.contextmanager
@@ -250,9 +302,8 @@ def sync_connection(data: dict[str, Any]) -> None:
 
 
 def synced_efforts() -> dict[str, dict[str, str]]:
-    """The levels a catalog sync stored. Reading them parses all of models.json, megabytes once the catalog is
-    synced: who asks about many models reads them once and hands them to model_efforts."""
-    return modelmetadata.clean_efforts(models_cache().get("efforts"))
+    """The levels a catalog sync stored, validated once per version of the catalog."""
+    return models_cache().get("efforts", {})
 
 
 def model_efforts(config: dict[str, Any], model: str | None = None, *,
@@ -342,6 +393,15 @@ def additional_directories(project: Path, settings: dict[str, Any] | None = None
     return list(dict.fromkeys(Path(p) for p in paths if isinstance(p, str) and Path(p).is_absolute()))
 
 
+def local_path(raw: str) -> Path:
+    """Expand only the current user's home, without looking up other accounts."""
+    if not raw.startswith("~"):
+        return Path(raw)
+    if raw != "~" and not raw.startswith(("~/", "~" + os.sep)):
+        raise ValueError("Use ~ for only your own home directory, or give an explicit path.")
+    return Path(str(Path.home()) + raw[1:])
+
+
 def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool = False) -> list[Path]:
     """Change the person's file picker without loading configuration from the added folder."""
     raw = raw.strip()
@@ -350,7 +410,7 @@ def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool
     if not raw:
         raise ValueError("Which folder?")
     try:
-        path = Path(os.path.abspath(cwd / Path(raw).expanduser()))
+        path = Path(os.path.abspath(cwd / local_path(raw)))
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError(f"Cannot resolve {raw}: {exc}") from None
     try:
@@ -515,12 +575,33 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
             "  freehand login anthropic   save an Anthropic API key and use Claude models")
 
 
-def models_cache() -> dict[str, Any]:
+def _read_models(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(osutil.read_text((auth.home() / "models.json")))
+        data = json.loads(osutil.read_text(path))
         return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError):
         return {}
+
+
+_models_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _models_at(path: Path, stamp: tuple[int, ...]) -> dict[str, Any]:
+    data = _read_models(path)
+    if "efforts" in data:
+        data["efforts"] = modelmetadata.clean_efforts(data["efforts"])
+    return data
+
+
+def models_cache() -> dict[str, Any]:
+    """Read-only snapshot. Writers read their own copy under the settings lock, never editing this one."""
+    path = auth.home() / "models.json"
+    # Creation, history and the live greeting all need the same multi-megabyte catalog. Serialize cache
+    # misses too: a sidebar refresh can be reading it at the same time as a new conversation.
+    with _models_lock:
+        stamp = _stamp(path)
+        return _models_at(path, stamp) if stamp is not None else {}
 
 
 def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
@@ -540,7 +621,7 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
             for m in data.get("data") or [] if isinstance(m, dict)
         ]
     with _settings_lock():
-        previous = models_cache()
+        previous = _read_models(auth.home() / "models.json")
         known = previous.get("models") or {}               # one cache for every provider: keep the others' entries
         for m in models:
             if not m.get("slug"):
@@ -622,7 +703,7 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
     if not updates:
         return 0
     with _settings_lock():
-        cache = models_cache()
+        cache = _read_models(auth.home() / "models.json")
         known = cache.get("models") if isinstance(cache.get("models"), dict) else {}
         for slug, entry in updates.items():
             prev = known.get(slug) if isinstance(known.get(slug), dict) else {}
@@ -704,9 +785,11 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
-    settings = load_settings()
+    if settings is None:
+        settings = load_settings()
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
@@ -749,7 +832,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           config: dict[str, Any] | None = None) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -761,7 +845,10 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
-    config = new_config(cwd, interactive=interactive, overrides=overrides)
+    if config is None:
+        config = new_config(cwd, interactive=interactive, overrides=overrides)
+    else:
+        config = dict(config, workdir=str(cwd))  # the worktree or scratch folder now exists
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
@@ -892,7 +979,9 @@ class _SidebarEntry:
                  None if self.header.get("title") else _stamp(d / "transcript.json"))
         if files != self.files:
             summary = _details(d, self.header.copy())
-            summary.pop("meta")       # the sidebar needs the turn count, not the full run metadata
+            # Activity needs progress from other windows, but not the full run metadata.
+            meta = summary.pop("meta")
+            summary["progress"] = {k: meta[k] for k in ("status", "model_calls", "bash_calls") if k in meta}
             self.summary, self.files = summary, files
         return self.summary
 
