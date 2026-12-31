@@ -8,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path, PureWindowsPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
@@ -326,30 +327,64 @@ def find_images(text: str, cwd: Path, max_bytes: int = attachments.OUTPUT_MAX, *
     return images, problems
 
 
+class ClipboardError(Exception):
+    """The clipboard could not be read at all, which is not the same as holding no image."""
+
+
+def _clipboard_png(out: subprocess.CompletedProcess[bytes]) -> bytes | None:
+    if out.returncode:
+        raise subprocess.SubprocessError(f"{out.args[0]} failed")
+    if len(out.stdout) > attachments.INPUT_MAX:
+        raise ClipboardError("clipboard image is too large")
+    if out.stdout and image_mime(out.stdout) != "image/png":
+        raise subprocess.SubprocessError(f"{out.args[0]} did not return a PNG")
+    return out.stdout or None
+
+
 def _windows_clipboard_image() -> bytes | None:
-    native = sys.platform == "win32"
-    if not native and not shutil.which("powershell.exe"):
-        return None
     # Keep binary data out of PowerShell's text pipeline and bound it before it crosses into WSL.
     script = ("$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms, System.Drawing; "
               "$image = [System.Windows.Forms.Clipboard]::GetImage(); "
               "if ($null -eq $image) { exit 0 }; "
               "$png = [System.IO.MemoryStream]::new(); "
               "$image.Save($png, [System.Drawing.Imaging.ImageFormat]::Png); "
-              f"if ($png.Length -gt {attachments.INPUT_MAX}) {{ exit 1 }}; "
+              f"if ($png.Length -gt {attachments.INPUT_MAX}) {{ exit 2 }}; "
               "$png.WriteTo([Console]::OpenStandardOutput())")
+    native = sys.platform == "win32"
     shell = "powershell" if native else "powershell.exe"
     options = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if native else {}
     out = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
                          stdin=subprocess.DEVNULL, capture_output=True, timeout=15 if native else 5, **options)
-    if out.returncode == 0 and len(out.stdout) <= attachments.INPUT_MAX and image_mime(out.stdout) == "image/png":
-        return out.stdout
-    return None
+    if out.returncode == 2:
+        raise ClipboardError("clipboard image is too large")
+    return _clipboard_png(out)
+
+
+def _display_clipboard_image(probe: list[str], read: list[str]) -> bytes | None:
+    types = subprocess.run(probe, capture_output=True, text=True, errors="replace", timeout=5)
+    if types.returncode:
+        raise subprocess.SubprocessError(f"{probe[0]} failed")
+    if "image/png" not in types.stdout.split():
+        return None
+    return _clipboard_png(subprocess.run(read, capture_output=True, timeout=5))
+
+
+def _linux_clipboard_readers() -> Iterable[Callable[[], bytes | None]]:
+    wsl = sys.platform == "linux" and (os.environ.get("WSL_INTEROP") or os.environ.get("WSL_DISTRO_NAME"))
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        yield partial(_display_clipboard_image, ["wl-paste", "--list-types"], ["wl-paste", "--type", "image/png"])
+        if not wsl:
+            return
+    if shutil.which("xclip"):
+        xclip = ["xclip", "-selection", "clipboard", "-t"]
+        yield partial(_display_clipboard_image, [*xclip, "TARGETS", "-o"], [*xclip, "image/png", "-o"])
+    if wsl and shutil.which("powershell.exe"):
+        yield _windows_clipboard_image
 
 
 def clipboard_image() -> bytes | None:
-    """The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF converted with
-    sips); Linux with wl-paste on Wayland or xclip on X11; Windows and the WSL fallback with PowerShell."""
+    """The clipboard image as PNG bytes, or None when it holds none. Raises ClipboardError if it cannot be read.
+    On WSL, try the Windows clipboard only after the Linux readers have not produced an image."""
     try:
         if sys.platform == "win32":
             return _windows_clipboard_image()
@@ -369,26 +404,27 @@ def clipboard_image() -> bytes | None:
                         data = Path(path).read_bytes()
                         return data or None
             return None
-        readers = []
-        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
-            readers.append((["wl-paste", "--list-types"], ["wl-paste", "--type", "image/png"]))
-        if shutil.which("xclip"):
-            xclip = ["xclip", "-selection", "clipboard", "-t"]
-            readers.append(([*xclip, "TARGETS", "-o"], [*xclip, "image/png", "-o"]))
-        for probe, read in readers:
+        answered = False
+        failure = None
+        for read in _linux_clipboard_readers():
             try:
-                types = subprocess.run(probe, capture_output=True, text=True, errors="replace", timeout=5)
-                if types.returncode == 0 and "image/png" in types.stdout.split():
-                    out = subprocess.run(read, capture_output=True, timeout=5)
-                    if out.returncode == 0 and image_mime(out.stdout) == "image/png":
-                        return out.stdout
-            except (OSError, subprocess.SubprocessError):
-                continue  # A reader can be installed without access to the display.
-        if sys.platform == "linux" and (os.environ.get("WSL_INTEROP") or os.environ.get("WSL_DISTRO_NAME")):
-            return _windows_clipboard_image()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return None
+                data = read()
+            except (OSError, subprocess.SubprocessError) as exc:
+                # Retry a broken reader, not a screenshot that exceeded the attachment limit.
+                failure = exc
+                continue
+            if data:
+                return data
+            answered = True
+        if answered:
+            return None
+        if failure is not None:
+            raise failure
+    except subprocess.TimeoutExpired as exc:
+        raise ClipboardError(f"{Path(str(exc.cmd[0])).name} did not answer") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ClipboardError(str(exc) or type(exc).__name__) from exc
+    raise ClipboardError("install wl-clipboard (Wayland) or xclip (X11)")
 
 
 def image_path(text: str, cwd: Path) -> Path | None:
