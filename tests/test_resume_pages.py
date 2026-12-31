@@ -127,7 +127,7 @@ def test_sidebar_still_skips_a_session_trashed_while_reading_metadata(tmp_path, 
 
 def test_long_resume_lists_use_wide_terminals_and_leave_room_for_the_folder_suffix():
     title = "Compare the two most recent measurements of the picker"
-    found = [dict(title=title, meta={}, turns=1, asked=1, cwd="/project/" + "a" * 36 + f"/{i:02d}")
+    found = [dict(title=title, meta={}, turns=1, asked=1, cwd="/project/" + "a" * 36 + f"/dir-{i:02d}")
              for i in range(tui.PICKER_ROWS + 1)]
 
     def draw(width, folders):
@@ -136,4 +136,8 @@ def test_long_resume_lists_use_wide_terminals_and_leave_room_for_the_folder_suff
         return "".join(text for _, text in body)
 
     assert title in draw(120, False)
-    assert "/00" in draw(80, True) and "/01" in draw(80, True)
+    across = draw(80, True)
+    assert "dir-00" in across and "dir-01" in across
+    for s in found:
+        s.update(title="Compare the measurements again", cwd="/repo")
+    assert "Compare the measurements again" in draw(80, True)

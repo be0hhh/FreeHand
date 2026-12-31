@@ -3770,8 +3770,10 @@ def session_rows(found: list[dict[str, Any]], folders: bool = False) -> tui.Lazy
             return tui.fit(title, 44), f"{where} · {tui.ago(s['asked'])} · {calls}{cost}"
         return title, f"{tui.ago(s['asked'])} · {calls}{cost}"
 
-    # Reserve space for the date, calls and cost, plus the 40-character folder and its separator when shown.
-    return tui.LazyRows(len(found), row, detail_width=32 + (43 if folders else 0))
+    if folders:
+        # Leave room for the folder and separator even if the date and cost have to be cut.
+        return tui.LazyRows(len(found), row, label_width=44, detail_width=43)
+    return tui.LazyRows(len(found), row)
 
 
 class JsonEvents:
