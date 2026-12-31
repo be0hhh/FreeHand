@@ -886,7 +886,10 @@ def info(d: Path, *, include: Callable[[dict[str, Any]], bool] | None = None,
         return {}
     if not defer_details:
         return _details(d, data)
-    _activity(d, data)
+    try:
+        _activity(d, data)
+    except FileNotFoundError:  # Moved to trash during the scan.
+        return {}
     return data
 
 
@@ -926,10 +929,7 @@ def _metadata(data: dict[str, Any]) -> None:
         meta = {}
     data["turns"] = meta.get("turn", 0)
     path = d / ".state" / "meta.json" if meta else d / "session.json"
-    try:
-        data["updated"] = path.stat().st_mtime
-    except FileNotFoundError:  # A second window can move the session to the trash while the picker is open.
-        data["updated"] = data["asked"]
+    data["updated"] = path.stat().st_mtime
     data["meta"] = meta
 
 

@@ -89,3 +89,51 @@ def test_startup_picker_ignores_a_session_trashed_before_drawing(tmp_path, monke
     monkeypatch.setattr(cli, "startup_select", pick)
     assert cli.pick_session(tmp_path, None, latest=False) is None
     assert not saved.exists()
+
+
+def test_continue_skips_a_choice_trashed_during_lookup(tmp_path, monkeypatch):
+    saved = session.create(tmp_path, interactive=True)
+    (saved / "messages.json").write_text('[{"time": 1}]')
+    lookup = session.for_cwd
+
+    def list_then_trash(*args, **kwargs):
+        found = lookup(*args, **kwargs)
+        session.trash(saved)
+        return found
+
+    monkeypatch.setattr(session, "for_cwd", list_then_trash)
+    assert cli.pick_session(tmp_path, None, latest=True) is None
+    assert not saved.exists()
+
+
+def test_sidebar_still_skips_a_session_trashed_while_reading_metadata(tmp_path, monkeypatch):
+    saved = session.create(tmp_path, interactive=True)
+    (saved / "messages.json").write_text('[{"time": 1}]')
+    meta = saved / ".state" / "meta.json"
+    meta.parent.mkdir(exist_ok=True)
+    meta.write_text('{"turn": 1}')
+    read = session.osutil.read_text
+
+    def read_then_trash(path):
+        result = read(path)
+        if path == meta:
+            session.trash(saved)
+        return result
+
+    monkeypatch.setattr(session.osutil, "read_text", read_then_trash)
+    assert session.SidebarIndex().read(lambda header: True) == []
+    assert not saved.exists()
+
+
+def test_long_resume_lists_use_wide_terminals_and_leave_room_for_the_folder_suffix():
+    title = "Compare the two most recent measurements of the picker"
+    found = [dict(title=title, meta={}, turns=1, asked=1, cwd="/project/" + "a" * 36 + f"/{i:02d}")
+             for i in range(tui.PICKER_ROWS + 1)]
+
+    def draw(width, folders):
+        rows = ui.session_rows(found, folders=folders)
+        body = tui.picker_body("Resume", rows, list(range(len(found))), 0, width)
+        return "".join(text for _, text in body)
+
+    assert title in draw(120, False)
+    assert "/00" in draw(80, True) and "/01" in draw(80, True)

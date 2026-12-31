@@ -3747,27 +3747,31 @@ def code_blocks(text: str) -> list[tuple[str, str]]:
 
 
 def _session_title(s: dict[str, Any]) -> str:
-    session.complete_row(s)
+    try:
+        session.complete_row(s)
+    except FileNotFoundError:  # Moved to trash while the picker was open. Check again on selection.
+        return ""
     return str(s["title"])
 
 
 def session_rows(found: list[dict[str, Any]], folders: bool = False) -> tui.LazyRows:
     def row(i: int) -> tuple[str, str]:
         s = found[i]
-        session.complete_row(s)
-        m = s["meta"]
+        title = _session_title(s) or "(no title)"
+        m = s.get("meta") or {}
         cost = ""
         if m.get("cost_known", True) and float(m.get("cost_usd") or 0) >= 0.01:
             cost = f" · {'≈' if m.get('auth') == 'chatgpt' else ''}${float(m.get('cost_usd') or 0):.2f}"
-        calls = f"{s['turns']} call{'s' * (s['turns'] != 1)}"
-        title = s["title"] or "(no title)"
+        turns = s.get("turns", 0)
+        calls = f"{turns} call{'s' * (turns != 1)}"
         if folders:                                  # the folder first, and a title short enough to leave it room
             where = short_path(Path(str(s.get("cwd") or "?")))
             where = where if len(where) <= 40 else "…" + where[-39:]          # its end tells folders apart
             return tui.fit(title, 44), f"{where} · {tui.ago(s['asked'])} · {calls}{cost}"
         return title, f"{tui.ago(s['asked'])} · {calls}{cost}"
 
-    return tui.LazyRows(len(found), row)
+    # Reserve space for the date, calls and cost, plus the 40-character folder and its separator when shown.
+    return tui.LazyRows(len(found), row, detail_width=32 + (43 if folders else 0))
 
 
 class JsonEvents:

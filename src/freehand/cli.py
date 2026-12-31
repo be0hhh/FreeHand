@@ -729,11 +729,12 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
         print("No earlier session in this directory; starting a new one.", file=sys.stderr)
         return None
     if latest:
-        return found[0]["path"]
-    from freehand import ui
-    pick = startup_select("Resume a session", ui.session_rows(found), subtitle="Esc starts a new session")
-    if pick is None:
-        return None
+        pick = 0
+    else:
+        from freehand import ui
+        pick = startup_select("Resume a session", ui.session_rows(found), subtitle="Esc starts a new session")
+        if pick is None:
+            return None
     chosen = found[pick]["path"]
     if not (chosen / "session.json").is_file():
         print("That session is no longer available; starting a new one.", file=sys.stderr)

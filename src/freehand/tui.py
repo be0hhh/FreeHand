@@ -2069,7 +2069,8 @@ def wrap(text: str, width: int) -> list[str]:
 class LazyRows:
     """Resolve expensive rows once per picker, when drawn or searched."""
 
-    def __init__(self, count: int, load: Callable[[int], tuple[str, str]]) -> None:
+    def __init__(self, count: int, load: Callable[[int], tuple[str, str]], *, detail_width: int = 32) -> None:
+        self.detail_width = detail_width
         self._rows: list[tuple[str, str] | None] = [None] * count
         self._load = load
 
@@ -2137,7 +2138,7 @@ def picker_body(title: str, rows: PickerRows, shown: list[int], at: int, width: 
     measure = page if isinstance(rows, LazyRows) else shown
     if isinstance(rows, LazyRows) and len(shown) > PICKER_ROWS:
         # Keep details aligned across pages without measuring off-screen titles.
-        label_max = min(PICKER_LABEL, room // 2)
+        label_max = max(room // 3, room - rows.detail_width - 2)
     else:
         label_max = max([get_cwidth(rows[i][0]) for i in measure] or [0])
     detail_max = max([get_cwidth(rows[i][1]) for i in measure] or [0])
