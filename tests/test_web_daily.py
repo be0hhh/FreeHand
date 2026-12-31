@@ -143,6 +143,26 @@ def test_repeated_terminal_open_does_not_create_multiple_shells(daily):
     assert daily.eval("held.filter(r => !r.body).length") == 1
 
 
+def test_worktree_setup_keeps_its_session_when_another_chat_is_open(client, chrome_page):
+    page = chrome_page
+    original, created = wb.create(client), wb.create(client)
+    scripts = [{"name": name, "command": f"echo {name}", "setup": True} for name in ("one", "two")]
+    assert wb.post(client, "scripts", original, items=scripts)[0] == 200
+    start(page, client, original)
+    page.eval("freehandPanels.refresh({pr: false})")
+    terminal_requests(page)
+    # The original chat is visible again by the time the new worktree's setup starts.
+    detail = {"id": created, "worktree": {"branch": "new"}}
+    page.eval(f"dispatchEvent(new CustomEvent('freehand-session-created', {{detail: {json.dumps(detail)}}}))")
+    for i, script in enumerate(scripts):
+        page.wait_for(f"held.length > {i}")
+        request = page.eval(f"held[{i}].body")
+        assert request["session"] == created
+        assert request["command"] == script["command"]
+        page.eval(f"held[{i}].resolve({{id: 'term-{i}'}})")
+    assert page.eval("$('termdock').hidden && !document.querySelector('.term-tab')")
+
+
 @pytest.mark.parametrize("stage", ["list", "start"])
 def test_terminal_late_response_stays_with_its_original_conversation(daily, client, stage):
     second = wb.create(client, True)
@@ -307,16 +327,21 @@ def test_terminal_failure_offers_retry_without_losing_the_draft(daily):
 
 @pytest.mark.parametrize("action", ["send", "retry"])
 def test_late_send_acknowledgement_cannot_restore_an_already_finished_spinner(daily, action):
-    hold_requests(daily, "path.endsWith('/message')")
+    hold_requests(daily, "path.endsWith('/message') || path.endsWith('/resume')")
     if action == "send":
         key(daily, "Enter")
     else:
-        daily.eval("window.withHeldMessages = api; api = (path, body) => path.endsWith('/rewind') "
-                   "? Promise.resolve({history:[],state:{...view.state},pictures:[]}) : withHeldMessages(path, body); "
-                   "void tryAgain(0, 'Try again')")
+        daily.eval("show({type:'user',text:'Try again',n:0}); "
+                   "show({type:'turn_end',status:'error',turn:3,summary:'Offline'}); "
+                   "show({type:'idle',state:{...view.state,busy:false}})")
+        click(daily, ".receipt .again")
     daily.wait_for("held.length === 1")
-    daily.eval("show({type:'user',text:'Try again',n:0}); "
-               "show({type:'idle', state:{...view.state, busy:false, stopping:false}}); "
+    if action == "retry":
+        assert daily.eval("held[0].path.endsWith('/resume') && held[0].body.turn === 3")
+        daily.eval("show({type:'turn_resume'})")
+    else:
+        daily.eval("show({type:'user',text:'Try again',n:0})")
+    daily.eval("show({type:'idle', state:{...view.state, busy:false, stopping:false}}); "
                "held[0].resolve({result:'started'})")
     daily.wait_for("!view.sending")
     assert daily.eval("!view.state.busy && !$('send').classList.contains('stop')")

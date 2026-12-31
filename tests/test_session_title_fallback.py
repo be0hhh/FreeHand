@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
-from freehand import session
+from freehand import cli, session
 
 
 def saved_session(cwd, content):
@@ -87,19 +86,40 @@ def test_folder_picker_skips_history_for_sessions_it_cannot_show(tmp_path, monke
     other = saved_session(tmp_path / "other", "other project")
     batch = session.create(tmp_path, interactive=False)
     (batch / "messages.json").write_text('[{"time": 2}]', encoding="utf-8")
-    read = Path.read_text
+    details = session._details
 
-    def check(path, *args, **kwargs):
-        if path.parent in (current, other, batch):
-            assert path.name == "session.json" and path.parent != current
-        return read(path, *args, **kwargs)
+    def check(d, data):
+        assert d == here
+        return details(d, data)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", check)
+        patch.setattr(session, "_details", check)
         rows = session.for_cwd(tmp_path, exclude=current)
         assert [(row["path"], row["title"]) for row in rows] == [(here, "local title")]
     assert [r["path"] for r in session.for_cwd(tmp_path, False, exclude=current)] == [batch, here]
     assert {r["path"] for r in session.all_sessions(exclude=current)} == {here, other, batch}
+
+
+def test_startup_picker_and_continue_skip_other_folders(tmp_path, monkeypatch):
+    first = saved_session(tmp_path, "older")
+    latest = saved_session(tmp_path, "newer")
+    (latest / "messages.json").write_text('[{"time": 2}]')
+    other = saved_session(tmp_path / "other", "not here")
+    read = session.osutil.read_text
+
+    def check(path):
+        if other in path.parents:
+            assert path == other / "session.json"
+        return read(path)
+
+    def pick(title, rows, **kwargs):
+        assert [row[0] for row in rows] == ["newer", "older"]
+        return 1
+
+    monkeypatch.setattr(session.osutil, "read_text", check)
+    monkeypatch.setattr(cli, "startup_select", pick)
+    assert cli.pick_session(tmp_path, None, latest=True) == latest
+    assert cli.pick_session(tmp_path, None, latest=False) == first
 
 
 def test_empty_folder_checks_for_other_sessions_without_reading_titles(tmp_path, monkeypatch):

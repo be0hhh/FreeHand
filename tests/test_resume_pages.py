@@ -1,6 +1,5 @@
 """The resume picker should only pay for the rows it displays or searches."""
 import json
-from pathlib import Path
 
 from freehand import cli, session, tui, ui
 
@@ -15,16 +14,16 @@ def test_resume_only_reads_visible_histories_and_details(tmp_path, monkeypatch):
         (d / ".state").mkdir(exist_ok=True)
         (d / ".state" / "meta.json").write_text('{"turn": 8, "cost_usd": 1.25}')
     reads = []
-    read = Path.read_text
+    read = session.osutil.read_text
 
-    def record(path, *args, **kwargs):
+    def record(path):
         if path.name in ("transcript.json", "meta.json"):
             reads.append(path)
-        return read(path, *args, **kwargs)
+        return read(path)
 
-    monkeypatch.setattr(Path, "read_text", record)
+    monkeypatch.setattr(session.osutil, "read_text", record)
     assert cli.pick_session(tmp_path, None, latest=True) == sessions[-1]
-    found = session.resume_candidates(tmp_path)
+    found = session.for_cwd(tmp_path, defer_details=True)
     rows = ui.session_rows(found)
     assert not reads
     shown = list(range(len(found)))
@@ -48,7 +47,7 @@ def test_resume_zero_time_and_call_only_sessions_still_sort_by_update(tmp_path):
     (calls / ".state" / "meta.json").write_text('{"turn": 1}')
     zero = session.create(tmp_path, interactive=True)
     (zero / "messages.json").write_text('[{"time": 0}]')
-    rows = session.resume_candidates(tmp_path)
+    rows = session.for_cwd(tmp_path, defer_details=True)
     assert {row["path"] for row in rows} == {calls, zero}
     assert [row["asked"] for row in rows] == sorted((row["updated"] for row in rows), reverse=True)
 
@@ -59,7 +58,7 @@ def test_untitled_row_can_be_renamed_before_drawing_without_rereading(tmp_path, 
     (saved / "messages.json").write_text('[{"time": 1}]')
     calls = []
     monkeypatch.setattr(session, "first_user_text", lambda path: calls.append(path) or "")
-    found = session.resume_candidates(tmp_path)
+    found = session.for_cwd(tmp_path, defer_details=True)
     assert ui._session_title(found[0]) == ""
     assert ui.session_rows(found)[0][0] == "(no title)"
     assert ui._session_title(found[0]) == ""

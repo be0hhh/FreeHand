@@ -14,9 +14,10 @@ function browser(render = false) {
   let visible = [], hash = "";
   const input = { value: "", focus() {} };
   const classList = { add() {}, remove() {}, toggle() {} };   // the page marks what just arrived, for the motion
-  const node = { focus() {}, classList };
+  const node = { focus() {}, classList, querySelectorAll: () => [] };
   const context = vm.createContext({
-    view, input, console, setTimeout, clearTimeout, changedTimer: 0, window: {freehandAuthHeaders: () => ({})},
+    view, input, console, setTimeout, clearTimeout, AbortController, changedTimer: 0,
+    window: {freehandAuthHeaders: () => ({})},
     authURL: (path) => `${path}?ticket=test-ticket`, scheduleAssetTicket() {},
     localStorage: { getItem() { return null; }, setItem() {} },
     $: (id) => id === "input" ? input : node,
@@ -36,6 +37,8 @@ function browser(render = false) {
            querySelector() { return null; }, querySelectorAll() { return []; } },
     welcome: () => "welcome", drawThumbs() {}, grow() {}, setWorking() {}, closeDrawer() {}, hidePopup() {},
     markSeen() {}, drawSessions() {}, refreshChanged() {}, applyTheme() {}, drawModel() {}, drawRetry() {},
+    drawProjectName() {},
+    clearRetry() {},
     atWork: (state) => Boolean(state && (state.busy || state.elsewhere)), URLSearchParams,
     closeBlocks() {}, endGroup() {}, foldTurn() {}, foldPart() {}, toBottom() {}, ensureLive() {}, foldLive() {},
     nearBottom: () => true, syncLatest() {}, syncOutbox() {}, removeWaiting() {}, pendingAttachments: () => [],
@@ -59,7 +62,7 @@ function browser(render = false) {
   vm.runInContext(app.slice(app.indexOf("const place ="), app.indexOf("const locationBody =")), context);
   vm.runInContext(app.slice(app.indexOf("const recall ="), app.indexOf("view.folded =")), context);
   vm.runInContext(app.slice(app.indexOf("async function loadOverview("), sessionStatus), context);
-  vm.runInContext(app.slice(app.indexOf("function hasDraft("), app.indexOf("// Status takes precedence")), context);
+  vm.runInContext(app.slice(app.indexOf("function hasDraft("), app.indexOf("function sessionRow(")), context);
   vm.runInContext(app.slice(app.indexOf("// ---- sessions"), app.indexOf("// ---- the composer")), context);
   if (render) {
     const end = app.indexOf("// ---- state: the header");
@@ -97,33 +100,45 @@ const cases = {
   async status_order() {
     const context = vm.createContext({
       localStorage: { getItem() { return null; }, setItem() {} },
-      view: { session: null }, document: { hidden: false },
+      view: { session: null }, document: { hidden: false }, queueMicrotask, keep() {},
       drafts: { draft: "unfinished", working2: "next turn", fresh: "follow up", spaces: "   " },
       draftImages: { image: [{}] }, draftFiles: { file: [{}] },
     });
     vm.runInContext(app.slice(sessionStatus, app.indexOf("function sessionRow(")), context);
+    vm.runInContext(app.slice(app.indexOf("function recent("), app.indexOf("function viewAll(")), context);
     vm.runInContext(`
       const rows = ["quiet", "draft", "working1", "fresh", "spaces", "working2", "image", "file", "new"]
         .map((id) => ({ id, updated: 100, busy: id.startsWith("working") }));
       seen.fresh = 0;
-      const ids = () => orderSessions(rows).map((s) => s.id).join(",");
+      const sessionRow = (s) => s.id;
+      const ids = () => {
+        const shown = [];
+        appendSessions({append: (id) => shown.push(id)}, {path: null, sessions: rows, count: rows.length});
+        return shown.join(",");
+      };
+      view.overview = {sidebar_limits: {conversations: 9}};
     `, context);
-    const ids = () => vm.runInContext("ids()", context);
-    assert.equal(ids(), "working1,working2,fresh,draft,image,file,quiet,spaces,new");
-    // Sorting is a view operation, not a mutation of the overview returned by the server.
-    assert.equal(vm.runInContext("rows[0].id", context), "quiet");
-    vm.runInContext('rows[2].busy = false; seen.working1 = 0', context);
-    assert.equal(ids(), "working2,working1,fresh,draft,image,file,quiet,spaces,new");
-    vm.runInContext('markSeen("working1", 100)', context);
-    assert.equal(ids(), "working2,fresh,draft,image,file,quiet,working1,spaces,new");
-    vm.runInContext('view.session = "fresh"', context);
-    assert.equal(ids(), "working2,draft,fresh,image,file,quiet,working1,spaces,new");
-    vm.runInContext('document.hidden = true', context);
-    assert.equal(ids(), "working2,fresh,draft,image,file,quiet,working1,spaces,new");
-    vm.runInContext('rows[0].pinned = true; rows[7].pinned = true', context);
-    assert.equal(ids(), "working2,fresh,file,draft,image,quiet,working1,spaces,new");
-    vm.runInContext('rows[2].busy = true', context);
-    assert.equal(ids(), "working1,working2,fresh,file,draft,image,quiet,spaces,new");
+    const run = (code) => vm.runInContext(code, context);
+    const stable = () => assert.equal(run("ids()"), "quiet,draft,working1,fresh,spaces,working2,image,file,new");
+    stable();
+    assert.equal(run("rows.filter(s => hasDraft(s.id)).map(s => s.id).join(',')"), "draft,fresh,working2,image,file");
+    run("rows[2].busy = false; seen.working1 = 0");
+    stable();
+    assert.equal(run("unreadRow(rows[2])"), true);
+    run('markSeen("working1", 100)');
+    stable();
+    assert.equal(run("unreadRow(rows[2])"), false);
+    run('view.session = "fresh"');
+    stable();
+    assert.equal(run("unreadRow(rows[3])"), false);
+    run("document.hidden = true");
+    stable();
+    assert.equal(run("unreadRow(rows[3])"), true);
+    run("rows[0].pinned = true; rows[7].pinned = true");
+    stable();
+    run("rows[2].busy = true");
+    stable();
+    assert.equal(run("rows[0].id"), "quiet");
   },
   async startup_navigation() {
     const b = browser();
@@ -294,11 +309,14 @@ const cases = {
     const b = browser();
     const first = b.context.openSession("A");
     await b.answer("A", "/other");
+    const refresh = b.context.loadOverview();
     await b.open("B");
     b.request("/api/state?cwd=%2Fother").resolve({ cwd: "/other" });
-    await tick();
+    b.request("/api/state?cwd=%2Fother").resolve({ cwd: "/other" });
+    await refresh;
     assert.equal(b.view.cwd, "/work", "a stale project lookup must not move the sidebar");
-    assert.equal(b.streams.length, 1, "a lookup completed after switching must not attach A's stream");
+    assert.equal(b.streams.length, 2, "A must listen without waiting for its project list");
+    assert.equal(b.streams[0].closed, true, "A must stop listening when B takes its place");
     assert.equal(b.view.session, "B");
     await first;
   },
@@ -322,7 +340,7 @@ const cases = {
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(refreshed, false, "switching must cancel A's pending changes refresh before B loads");
     old.emit({ type: "tool_start", args: { command: "from A while B loads" } });
-    assert.equal(b.shown.length, 1, "old events must be ignored as soon as switching starts");
+    assert.equal(b.shown.length, 2, "A is still visible while B loads and must keep receiving events");
     await b.answer("B");
     b.greet(b.streams.at(-1), "B");
     await pending;
