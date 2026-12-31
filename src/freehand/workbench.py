@@ -4,9 +4,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, attachments, limits, safepath, session, workbench_state
-from freehand.runtime import auth
+from freehand import __version__, attachments, gitpaths, limits, safepath, session, workbench_state
+from freehand.runtime import auth, osutil
 from freehand.terminals import Terminal
 
 
@@ -35,7 +35,7 @@ def require(condition: Any, message: str, status: int = 400) -> None:
 
 def read_json(path: Path) -> dict:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(osutil.read_text(path))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -74,7 +74,24 @@ def all_records(trash: bool = False) -> list[dict]:
             if p.is_dir() and not p.is_symlink() and (p / "session.json").is_file()]
 
 
-def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
+def windows_editor_command(editor: str, path: Path, line: int | None = None) -> list[str] | str:
+    """How to start an editor's command on Windows, where it is a .cmd file (code.cmd) that cmd.exe runs. cmd.exe reads
+    & | < > ^ in an unquoted argument as its own syntax, so the path is always quoted; a quote cannot occur in a
+    Windows file name, and % (which is expanded even inside quotes) is refused."""
+    program = shutil.which(editor)
+    if not program:
+        raise WorkbenchError(f"The {editor} command was not found. Add it to PATH and restart Freehand.", 409)
+    goto = line is not None and editor != "zed"
+    target = f"{path}:{max(1, line)}" if goto else str(path)
+    if not program.lower().endswith((".cmd", ".bat")):
+        return [program, "--goto", target] if goto else [program, target]
+    if "%" in str(path) or '"' in str(path):
+        raise WorkbenchError("This name cannot be passed to the editor on Windows. Use Copy path instead.", 415)
+    flag = " --goto" if goto else ""
+    return f'"{program}"{flag} "{target}"'
+
+
+def run(cwd: Path, args: list[str] | str, timeout: int = 20) -> str:
     try:
         result = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
                                 encoding="utf-8", errors="replace", timeout=timeout,
@@ -83,7 +100,8 @@ def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
     except subprocess.TimeoutExpired:
         raise WorkbenchError("The operation timed out. Check the terminal before trying it again.", 409) from None
     except OSError:
-        raise WorkbenchError(f"Could not start {args[0]}. Is it installed?", 409) from None
+        name = args[0] if isinstance(args, list) else "the editor"
+        raise WorkbenchError(f"Could not start {name}. Is it installed?", 409) from None
     require(result.returncode == 0, (result.stderr or result.stdout or "The operation failed.")[-4000:], 409)
     return result.stdout[:1_000_000]
 
@@ -130,8 +148,8 @@ def read_git(cwd: Path, *args: str, timeout: int = 20, names: list[str] | None =
     return run(cwd, [*GIT, *READ_ONLY, *no_filters(names), *args], timeout)
 
 
-def in_related_worktree(cwd: Path, path: Path) -> bool:
-    """Allow a resolved reply file only in another live, registered worktree of cwd's repository."""
+def related_worktree_root(cwd: Path, path: Path) -> Path | None:
+    """Return the live, registered sibling worktree containing a resolved reply file, if any."""
     def identity(folder: Path) -> tuple[Path, Path] | None:
         lines = git(folder, "rev-parse", "--show-toplevel", "--git-common-dir", timeout=2).splitlines()
         if len(lines) != 2 or not all(lines):
@@ -142,7 +160,7 @@ def in_related_worktree(cwd: Path, path: Path) -> bool:
         listing = git(cwd, "worktree", "list", "--porcelain", "-z", timeout=2)
         # NUL framing preserves spaces, quotes and Unicode; truncated output must not grant access.
         if not listing.endswith("\0\0"):
-            return False
+            return None
         for block in listing.split("\0\0"):
             fields = dict(field.split(" ", 1) if " " in field else (field, "") for field in block.split("\0"))
             raw = fields.get("worktree")
@@ -155,14 +173,23 @@ def in_related_worktree(cwd: Path, path: Path) -> bool:
             if not source or root == source[0]:
                 continue
             # A stale registration or a replaced/symlinked directory is not an authorization.
-            return identity(root) == (root, source[1])
+            return root if identity(root) == (root, source[1]) else None
     except (WorkbenchError, OSError, ValueError, RuntimeError):
-        return False
-    return False
+        return None
+    return None
 
 
 def git_root(cwd: Path) -> Path:
     return Path(read_git(cwd, "rev-parse", "--show-toplevel", names=[]).strip()).resolve()
+
+
+def git_entry(root: Path, raw: str) -> Path:
+    """Git tracks the link at the selected path. Its target may be missing or outside the repository."""
+    require(isinstance(raw, str) and not any(ord(c) < 32 for c in raw), "Invalid path.")
+    path = root / raw
+    require(path.is_relative_to(root) and ".." not in path.parts, "That path is outside this working folder.", 403)
+    require(path == root or path.parent.resolve() == path.parent, "Git does not traverse symbolic links.", 403)
+    return path
 
 
 def status_rows(root: Path, names: list[str]) -> list[dict]:
@@ -181,8 +208,13 @@ def status_rows(root: Path, names: list[str]) -> list[dict]:
     if names and rows:
         wanted, filtered = set(names), set()
         paths = [r["path"] for r in rows]
-        for i in range(0, len(paths), 200):
-            out = read_git(root, "check-attr", "-z", "filter", "--", *paths[i:i + 200], names=names).split("\0")
+        command = ["check-attr", "-z", "filter", "--"]
+        try:
+            groups = gitpaths.batches([*GIT, *READ_ONLY, *no_filters(names), *command], paths)
+        except gitpaths.TooLong as exc:
+            raise WorkbenchError(str(exc), 409) from None
+        for group in groups:
+            out = read_git(root, *command, *group, names=names).split("\0")
             filtered |= {out[j] for j in range(0, len(out) - 2, 3) if out[j + 2] in wanted}
         for r in rows:
             r["unchecked"] = r["path"] in filtered and r["worktree"] not in "?D"
@@ -192,7 +224,9 @@ def status_rows(root: Path, names: list[str]) -> list[dict]:
 def push_target(root: Path, branch: str, names: list[str] | None = None) -> tuple[str, str] | None:
     """(remote, remote ref) a push of *branch* that has an upstream goes to: the remote Git pushes to
     (branch.<name>.pushRemote, remote.pushDefault, else its upstream's remote), and there the branch it tracks
-    when that is the upstream's remote, else the same name. Freehand pushes exactly this one refspec, so it is also
+    when that is the upstream's remote and has this branch's name (or push.default says to push to the upstream),
+    else the same name: a branch started from origin/main tracks main, and must not be pushed onto it. Freehand
+    pushes exactly this one refspec, so it is also
     what the person is shown before confirming. None without an upstream."""
     if not branch or branch.startswith("-"):
         return None
@@ -208,7 +242,9 @@ def push_target(root: Path, branch: str, names: list[str] | None = None) -> tupl
         return None
     remote = config(f"branch.{branch}.pushRemote") or config("remote.pushDefault") or upstream_remote
     merge = config(f"branch.{branch}.merge")
-    ref = merge if remote == upstream_remote and merge.startswith("refs/heads/") else f"refs/heads/{branch}"
+    own = f"refs/heads/{branch}"
+    tracked = remote == upstream_remote and merge.startswith("refs/heads/")
+    ref = merge if tracked and (merge == own or config("push.default") in ("upstream", "tracking")) else own
     return remote, ref
 
 
@@ -257,7 +293,7 @@ def endpoint(value: Any) -> str:
 
 def parse_mcp(command: str, pairs: str) -> tuple[list[str], dict[str, str]]:
     try:
-        argv, entries = shlex.split(command), shlex.split(pairs)
+        argv, entries = osutil.split_command(command), osutil.split_command(pairs)
     except ValueError as exc:
         raise WorkbenchError(f"Check the quotes: {exc}") from None
     require(all("=" in item and item.split("=", 1)[0] for item in entries), "Use NAME=VALUE for each entry.")
@@ -308,8 +344,12 @@ def validate_advanced(values: dict) -> None:
             endpoint(value)
         elif key == "gateway":
             require(isinstance(value, dict)
-                    and set(value) <= {"api_base", "api_key_env", "accounts", "anthropic_api_base"},
-                    "Gateway uses api_base, api_key_env, accounts and optional anthropic_api_base.")
+                    and set(value) <= {"api_base", "api_key_env", "accounts", "anthropic_api_base", "model_providers"},
+                    "Gateway uses api_base, api_key_env, accounts, anthropic_api_base and model_providers.")
+            try:
+                session.validate_model_providers(value.get("model_providers", {}))
+            except session.SettingsError as exc:
+                raise WorkbenchError(str(exc)) from None
             endpoint(value.get("api_base"))
             if "anthropic_api_base" in value:
                 endpoint(value["anthropic_api_base"])
@@ -346,8 +386,12 @@ def validate_advanced(values: dict) -> None:
                 validate_advanced(options)
         elif key in ("request_extra", "shell_environment_policy"):
             require(isinstance(value, dict), f"{key} must be a JSON object.")
-        elif key in ("bash_timeout_s", "retry_budget_s"):
+        elif key == "bash_timeout_s":
             require(type(value) in (int, float) and 1 <= value <= 86400, f"{key} must be 1–86400 seconds.")
+        elif key == "retry_budget_s":
+            # A wait cap, not a timeout: 0 and fractional seconds are meaningful, with no upper bound.
+            require(type(value) in (int, float) and math.isfinite(value) and value >= 0,
+                    f"{key} must be 0 or more seconds.")
         elif key in ("request_max_retries", "stream_max_retries"):
             require(type(value) is int and 0 <= value <= 100, f"{key} must be 0–100 retries.")
         elif key == "stream_idle_timeout_ms":
@@ -360,14 +404,13 @@ def validate_advanced(values: dict) -> None:
 
 def locked(path: Path) -> bool:
     try:
-        import fcntl
-        with (path / ".state" / "session.lock").open("r") as stream:
+        with session.session_lock_path(path).open("r") as stream:
             try:
-                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                fcntl.flock(stream, fcntl.LOCK_UN)
+                osutil.lock(stream, exclusive=False, blocking=False)
+                osutil.unlock(stream)
             except BlockingIOError:
                 return True
-    except (ImportError, OSError):
+    except OSError:
         pass
     return False
 
@@ -378,7 +421,19 @@ class Workbench:
         auth.home().mkdir(parents=True, exist_ok=True, mode=0o700)
         self.started = time.time()
         self.terminals: dict[str, Terminal] = {}
+        self._activity: dict[Path, tuple[tuple, dict]] = {}
         self.lock = threading.RLock()
+
+    def _activity_details(self, path: Path) -> tuple[tuple, dict]:
+        # Other windows can replace either file. Cache only the fields a card uses, never the config.
+        config, ended = path / "config.json", path / ".state" / "workbench.json"
+        stamp = (session._stamp(config), session._stamp(ended))
+        cached = self._activity.get(path)
+        if cached and cached[0] == stamp:
+            return cached
+        result = read_json(ended)
+        return stamp, {"model": read_json(config).get("model", ""), "outcome": result.get("outcome"),
+                       "summary": result.get("summary")}
 
     def context(self, data: dict) -> tuple[Any, Path]:
         sid = data.get("session")
@@ -444,24 +499,33 @@ class Workbench:
             from freehand import ui                 # here, not at the top: ui is heavy and imports half the package
             rows = []
             seen = json.loads(workbench_state.read().get("freehand.seen", "{}"))
-            for s in self.hub.listed_sessions():
+            # Filter before resolving missing titles: a headless job can have a large untitled transcript.
+            include = (lambda s: bool(s.get("interactive"))) if action == "tasks" else None
+            activity = {}
+            for s in self.hub.listed_sessions(include):
                 row = self.hub.row(s)
-                meta = s.get("meta") or {}
+                meta = s.get("meta") or s.get("progress") or {}
                 row["busy"] = row["busy"] or locked(s["path"])
-                ended = read_json(s["path"] / ".state" / "workbench.json")
+                if action == "tasks":
+                    entry = self._activity_details(s["path"])
+                    activity[s["path"]] = entry
+                    ended = entry[1]
+                    row["model"] = ended["model"]
+                else:
+                    ended = read_json(s["path"] / ".state" / "workbench.json")
                 outcome = ended.get("outcome")
                 state = outcome or meta.get("status", "")
                 if not row["busy"] and meta.get("status") == "running":
                     state = "interrupted"
-                config = read_json(s["path"] / "config.json")
-                service = ui.service_text(config, str(meta.get("auth") or ""))
-                row.update({"updated": s["updated"], "cost": meta.get("cost_usd", 0),
-                            "cost_known": meta.get("cost_known", True), "model": config.get("model", ""),
-                            # a plan is not billed by the token: its cost is what the same use would cost by key
-                            "service": service, "plan": service in ui.PLAN_SERVICES,
-                            "input": meta.get("input_tokens", 0), "output": meta.get("output_tokens", 0),
-                            "status": state, "seen": seen.get(s["id"], 0),
-                            "summary": str(ended.get("summary") or "") if outcome == state else ""})
+                if action == "usage":
+                    config = read_json(s["path"] / "config.json")
+                    service = ui.service_text(config, str(meta.get("auth") or ""))
+                    # A plan's cost is what the same use would cost by key, not a token bill.
+                    row.update(cost=meta.get("cost_usd", 0), cost_known=meta.get("cost_known", True),
+                               model=config.get("model", ""), service=service, plan=service in ui.PLAN_SERVICES,
+                               input=meta.get("input_tokens", 0), output=meta.get("output_tokens", 0))
+                row.update(status=state, seen=seen.get(s["id"], 0),
+                           summary=str(ended.get("summary") or "") if outcome == state else "")
                 c = self.hub.controllers.get(s["id"])
                 if row["busy"]:                         # for Activity: since when, and what it is at now
                     live = (c.agent.meta if c else None) or meta
@@ -469,6 +533,9 @@ class Workbench:
                                 "doing": c.doing if c and c.busy else None,
                                 "steps": live.get("model_calls", 0), "commands": live.get("bash_calls", 0)})
                 rows.append(row)
+            if action == "tasks":
+                self._activity = activity  # drop deleted conversations after each complete scan
+                return {"items": rows}
             return {"items": rows,
               "note": "Local session estimates, not a provider bill or remaining subscription quota."}
         if action == "limits":
@@ -522,18 +589,29 @@ class Workbench:
                     pass
             return {"root": str(base), "folder": str(folder), "items": rows, "cut": len(rows) == 2000}
         if action == "git":
-            return git_status(cwd)
+            try:
+                return git_status(cwd)
+            except WorkbenchError:
+                # A folder outside any repository is an ordinary place to talk: the page says so, where Git's own
+                # "fatal: not a git repository" read as something broken that trying again might mend.
+                if not shutil.which(session.GIT[0]) or session.git_root(cwd) is not None:
+                    raise
+                return {"repo": False}
         if action == "git-commit":
             revision = data.get("commit", "")
             require(isinstance(revision, str) and re.fullmatch(r"[a-fA-F0-9]{4,64}", revision), "Invalid commit ID.")
-            patch = read_git(git_root(cwd), "show", "--no-ext-diff", "--no-textconv", "--no-color", revision, "--")
+            patch = read_git(git_root(cwd), "-c", "core.quotePath=false", "show", "--no-ext-diff", "--no-textconv",
+                             "--no-color", revision, "--")
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000}
         if action == "git-diff":
             root = git_root(cwd)
-            path = str(inside(root, data.get("path") or ".", exists=False).relative_to(root))
+            file = git_entry(root, data.get("path") or ".")
+            path = str(file.relative_to(root))
             staged = data.get("staged") == "1"
-            if data.get("untracked") == "1":
-                file = inside(root, path)
+            if data.get("untracked") == "1" and file.is_symlink():
+                patch = "+" + os.readlink(file)
+            elif data.get("untracked") == "1":
+                require(file.exists(), "That path no longer exists.", 404)
                 require(file.is_file() and file.stat().st_size <= 1_000_000,
                   "This file is too large to show as a diff.")
                 try:
@@ -541,8 +619,9 @@ class Workbench:
                 except UnicodeError:
                     patch = "Binary file. Open the file preview instead."
             else:
-                patch = read_git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                                 "--ignore-submodules=dirty", *(["--cached"] if staged else []), "--", path)
+                patch = read_git(root, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv",
+                                 "--no-color", "--ignore-submodules=dirty", *(["--cached"] if staged else []),
+                                 "--", path)
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000, "path": path}
         if action == "terminals":
             return {"items": [t.read(int(data.get("after") or 0)) for t in self.terminals.values()
@@ -587,7 +666,16 @@ class Workbench:
             require(data.get("confirm") is True, "Confirm the installation first.")
             return limits.install(str(data.get("service") or ""))
         if action == "state":
-            return workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
+            result = workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
+            # A failed save must leave the follow-up available on the next open.
+            receipts = data.get("returns")
+            if isinstance(receipts, dict):
+                for return_id, sid in receipts.items():
+                    controller = self.hub.controllers.get(sid) if isinstance(sid, str) else None
+                    if controller is not None:
+                        with controller.lock:
+                            controller.pending_returns.pop(return_id, None)
+            return result
         if action == "restore":
             name = data.get("id")
             require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", name), "Invalid trash entry.")
@@ -706,15 +794,23 @@ class Workbench:
                 raise WorkbenchError("Unknown terminal operation.")
             return {"ok": True}
         if action == "open-folder":
-            run(cwd, ["/usr/bin/open", str(cwd)] if sys.platform == "darwin" else ["xdg-open", str(cwd)])
+            if osutil.WINDOWS:
+                try:
+                    os.startfile(str(cwd))
+                except OSError:
+                    raise WorkbenchError("Windows could not open this folder. Use Copy path instead.", 409) from None
+            else:
+                run(cwd, ["/usr/bin/open" if sys.platform == "darwin" else "xdg-open", str(cwd)])
             return {"ok": True}
         if action == "editor":
             editor = data.get("editor") or "code"
             require(editor in ("code", "cursor", "windsurf", "zed"), "Choose a supported editor.")
             target = inside(cwd, data.get("path") or ".")
             line = int(data.get("line") or 1)
-            args = [editor, str(target)]
-            if target.is_file() and editor != "zed":
+            args: list[str] | str = [editor, str(target)]
+            if osutil.WINDOWS:
+                args = windows_editor_command(editor, target, line if target.is_file() else None)
+            elif target.is_file() and editor != "zed":
                 args = [editor, "--goto", f"{target}:{max(1, line)}"]
             run(cwd, args)
             return {"ok": True}
@@ -722,7 +818,8 @@ class Workbench:
             self.idle_folder(cwd)
             source = inside(cwd, data.get("path") or ".")
             raw = data.get("destination")
-            require(isinstance(raw, str) and raw.startswith(("/", "~")), "Choose an absolute destination path.")
+            require(isinstance(raw, str) and (raw.startswith("~") or os.path.isabs(raw)),     # C:\... on Windows
+                    "Choose an absolute destination path.")
             target = Path(raw).expanduser().resolve()
             require(not target.exists(),
               "The destination already exists. Choose a new name; nothing was overwritten.", 409)
@@ -760,7 +857,7 @@ class Workbench:
             operation = data.get("action")
             paths = data.get("paths") or []
             require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid paths.")
-            paths = [str(inside(root, p, exists=False).relative_to(root)) for p in paths]
+            paths = [str(git_entry(root, p).relative_to(root)) for p in paths]
             ref = str(data.get("branch") or "")
             if operation in ("stage", "unstage", "discard"):
                 require(paths, "Select at least one file.")

@@ -2,6 +2,7 @@
 area at narrow widths, signing in from inside a session, and /mcp, /diff, /copy, /help and /status."""
 from __future__ import annotations
 
+import os
 import io
 import json
 import stat
@@ -10,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call as invocation
+from unittest.mock import Mock
 
 import pytest
 from prompt_toolkit.data_structures import Size
@@ -78,14 +79,54 @@ def contrast(a: str, b: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
+def test_a_link_in_a_reply_has_the_browsers_link_colour_and_not_the_accent(monkeypatch):
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    monkeypatch.delenv("PROMPT_TOOLKIT_COLOR_DEPTH", raising=False), monkeypatch.delenv("NO_COLOR", raising=False)
+    for p in style.PALETTES.values():
+        link = style.rich_theme(p).styles["markdown.link"]
+        assert link.color.triplet.hex == p["link"].lower() != p["accent"].lower() and link.underline
+    web = (Path(style.__file__).parent / "web" / "app.css").read_text(encoding="utf-8")
+    assert f"--link: {LIGHT['link'].lower()};" in web and f"--link: {DARK['link'].lower()};" in web
+
+
+def test_the_palette_is_drawn_as_it_is_where_the_terminal_draws_every_colour(monkeypatch):
+    from prompt_toolkit.output import ColorDepth
+    monkeypatch.delenv("PROMPT_TOOLKIT_COLOR_DEPTH", raising=False), monkeypatch.delenv("NO_COLOR", raising=False)
+
+    def screen() -> ColorDepth:
+        return input_area(80, []).app.color_depth
+
+    monkeypatch.delenv("COLORTERM", raising=False)                # not said: what the output takes itself, as before
+    assert style.colour_depth() is None and not style.true_colour()
+    assert screen() == input_area(80, []).app.output.get_default_color_depth() != ColorDepth.TRUE_COLOR
+    for said in ("truecolor", "24bit"):
+        monkeypatch.setenv("COLORTERM", said)
+        assert style.colour_depth() == screen() == ColorDepth.TRUE_COLOR and style.true_colour()
+    monkeypatch.setenv("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_8_BIT")                     # what a person set wins
+    assert style.colour_depth() == screen() == ColorDepth.DEPTH_8_BIT and not style.true_colour()
+    monkeypatch.delenv("PROMPT_TOOLKIT_COLOR_DEPTH"), monkeypatch.setenv("NO_COLOR", "1")
+    assert style.colour_depth() == ColorDepth.DEPTH_1_BIT and not style.true_colour()
+
+
+def test_a_link_among_256_colours_is_one_of_them_and_not_the_darker_neighbour(monkeypatch):
+    monkeypatch.delenv("COLORTERM", raising=False), monkeypatch.delenv("PROMPT_TOOLKIT_COLOR_DEPTH", raising=False)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    steps = {"00", "5f", "87", "af", "d7", "ff"}                  # the colour cube of the 256: drawn exactly as named
+    for p in style.PALETTES.values():
+        link = style.rich_theme(p).styles["markdown.link"].color.triplet.hex
+        assert link == p["link256"].lower() != p["link"].lower() and {link[1:3], link[3:5], link[5:7]} <= steps
+    assert DARK["link256"] == "#00AFD7"        # #0096AF would be drawn as #0087AF, a fifth darker than the browser's
+
+
 # ---- the logo's colours ------------------------------------------------------------------------------------------ #
 def test_both_palettes_follow_the_logo_and_every_colour_can_be_read():
     assert meter.spectrum(DARK) == "#FFC42E #FF8A2A #FF4A4A #FF4D8D #D43DD0 #7A4DFF #3A78FF #22C3F3".split()
     assert DARK["accent"] == "#A48BFF" and LIGHT["accent"] == "#6B3FF2"         # what a person acts on is violet
     assert DARK["shell"] == "#FF4D8D" and LIGHT["shell"] == "#D92A5E"           # the shell's $ is pink
+    assert DARK["link"] == "#0096AF" and LIGHT["link"] == "#007387"             # a link is the browser's teal
     assert set(DARK) == set(LIGHT)
     for name, p in style.PALETTES.items():
-        for role in ("text", "dim", "accent", "ok", "err", "warn", "code", "shell", "str", "num"):
+        for role in ("text", "dim", "accent", "link", "link256", "ok", "err", "warn", "code", "shell", "str", "num"):
             assert contrast(p[role], GROUND[name]) >= 4.0, (name, role)
             assert contrast(p[role], p["band"]) >= 3.5, (name, role, "on the band")
         assert contrast(p["add"], p["add_bg"]) >= 4.0 and contrast(p["del"], p["del_bg"]) >= 4.0
@@ -209,6 +250,18 @@ def test_code_blocks_use_the_palette_on_a_dark_and_on_a_light_terminal():
         assert f"38;2;{rgb(p['accent'])};49mdef" in out and f"38;2;{rgb(p['str'])};49mx" in out
         assert f"3;38;2;{rgb(p['dim'])};49m# why" in out                              # the comment, grey and italic
         assert "48;2" not in out                                                      # on the terminal's own ground
+
+
+def test_an_answer_sent_while_the_model_works_waits_as_what_was_said(tmp_path):
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+                         console=Console(file=io.StringIO(), width=80))
+    app.turn_t0 = time.time() - 5
+    app.renderer.asked["0123456789ab"] = ["Export format?", "File name?"]
+    app.queued = ["Reply to 0123456789ab:\nExport format?\nCSV\nFile name?\nreport.csv"]
+    waiting = plain(app.activity()).split("\n")[-1]
+    assert waiting == " │  ↳ CSV · report.csv · at the next step · ↑ takes it back"   # not the form the model reads
+    app.queued = ["Reply to 0123456789ab:\nSkipped."]
+    assert plain(app.activity()).split("\n")[-1].startswith(" │  ↳ Skipped · at the next step")
 
 
 def test_the_activity_line_names_the_running_command_and_times_it(tmp_path, monkeypatch):
@@ -370,7 +423,8 @@ def test_a_first_start_without_credentials_offers_the_ways_to_sign_in_and_takes_
     drv.send("sk-ant-never-shown\r")
     drv.back()
     assert providers.api_key("ANTHROPIC_API_KEY") == "sk-ant-never-shown"
-    assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
+    if os.name != "nt":  # no mode bits on Windows: the profile directory keeps it private
+        assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
     assert "Anthropic API key saved in" in drv.out and "New sessions use Anthropic" in drv.out
     cfg = drv.app.agent.cfg                                       # the session that had no key gave way to one that has
     assert cfg["provider"] == "anthropic" and session.credentials_problem(cfg) is None
@@ -514,7 +568,8 @@ def test_the_chatgpt_link_stands_alone_on_its_lines_and_ssh_says_how_to_come_bac
     drv.send("\r")                                                # Continue with ChatGPT
     said(drv, "Sign-in failed")
     lines = drv.out.splitlines()
-    first = next(i for i, ln in enumerate(lines) if ln.startswith("https://auth.example"))
+    prefix = url.partition("?")[0] + "?"
+    first = next(i for i, ln in enumerate(lines) if ln.startswith(prefix))
     joined = "".join(lines[first:first + 5])
     assert url in joined                                           # the wrapped pieces join back into the link
     assert copied == [url] and "ssh -L 1455:127.0.0.1:1455" in " ".join(drv.out.split())
@@ -646,7 +701,8 @@ def test_mcp_lists_the_servers_and_the_tools_of_the_one_picked(tmp_path, monkeyp
     drv.send("\r")
     said(drv, "files · ")
     said(drv, "fail  Always fails.")
-    assert "· 2 tools" in drv.out and "echo  Say it back." in drv.out and "Second line." not in drv.out
+    assert "· 2 tools" in " ".join(drv.out.split())                     # a long path to the script wraps the line
+    assert "echo  Say it back." in drv.out and "Second line." not in drv.out
     drv.back()
     drv.send("/mcp gone\r")
     said(drv, "gone: could not start")
@@ -657,96 +713,104 @@ def test_mcp_lists_the_servers_and_the_tools_of_the_one_picked(tmp_path, monkeyp
 
 
 @pytest.fixture
-def diff_app():
-    app = ui.Interactive.__new__(ui.Interactive)
-    app.renderer, app.output = renderer(width=120)
-    app.c = SimpleNamespace(width=120, is_terminal=True)
-    app._last_snap = None
-    app.snap_lock = threading.Lock()
-    app.select = Mock(return_value=None)
-    app.snaps = Mock(disabled=False)
-    app.snaps.entries.return_value = [{"commit": "first", "label": "start"}, {"commit": "last", "label": "edit"}]
-    files = [dict(path=p, status="M", binary=False, added=1, deleted=0) for p in ("other.py", "all", "--pick")]
-    files[0]["binary"] = True
-    app.snaps.diff.return_value = {"to": "now", "files": files, "patch": ""}
-    return app
-
-
-@pytest.mark.parametrize("arg,base,index,name", [("--pick", "last", 1, "all"), ("--pick all", "first", 2, "--pick")])
-def test_diff_pick_inspects_one_literal_path_from_the_listed_snapshot(diff_app, arg, base, index, name):
-    app = diff_app
-    summary = app.snaps.diff.return_value
-    app.snaps.diff.side_effect = [summary, {"files": [summary["files"][index]], "patch": "+chosen"}]
-    app.select.return_value = index
-    app.command(f"/diff {arg}")
-    assert app.select.call_args.args[1] == [("other.py", "M  binary"), ("all", "M  +1 −0"), ("--pick", "M  +1 −0")]
-    assert app.snaps.diff.call_args_list == [invocation(base, max_chars=0, path=""),
-                                             invocation(base, to="now", max_chars=10_000_000, only_file=name)]
-    out = app.output.getvalue()
-    assert f"1 file changed since your {base} message" in out and "+chosen" in out and "other.py" not in out
-
-
-def test_diff_pick_keeps_the_listed_version_across_edits(diff_app, tmp_path):
+def diff_app(tmp_path):
     work, state = tmp_path / "work", tmp_path / "session"
     work.mkdir()
     state.mkdir()
-    path = work / "all"
+    app = ui.Interactive.__new__(ui.Interactive)
+    app.renderer, app.output = renderer(width=120)
+    app.c = SimpleNamespace(width=120, is_terminal=True)
+    app._last_snap = app.log = None
+    app.snap_lock = threading.Lock()
+    app.snaps = ui.Snapshots(state, work)
+    app.screen = io.StringIO()
+    app.pt_output = PlainTextOutput(app.screen)
+    with create_pipe_input() as inp:
+        app.pt_input = inp
+        yield app
+
+
+@pytest.mark.parametrize("arg,name,which,old", [("--pick", "all", "last", "interim"),
+                                                ("--pick all", "--pick", "first", "before")])
+def test_diff_pick_keeps_the_listed_version_across_edits(diff_app, arg, name, which, old):
+    work = diff_app.snaps.workdir
+    path = work / name
     path.write_text("before\n")
-    diff_app.snaps = ui.Snapshots(state, work)
-    diff_app.snaps.checkpoint("edit")
+    assert diff_app.snaps.checkpoint("start")
+    path.write_text("interim\n")
+    assert diff_app.snaps.checkpoint("edit")
     path.write_text("listed\n")
     (work / "other").write_text("unrelated\n")
 
     def select(title, rows, subtitle):
-        assert rows[0] == ("all", "M  +1 −1")
+        assert not diff_app.snap_lock.locked()
+        assert rows == [(name, "M  +1 −1"), ("other", "A  +1 −0")]
         path.write_text("later\n")
         return 0
 
     diff_app.select = select
-    diff_app.command("/diff --pick")
+    diff_app.command(f"/diff {arg}")
     out = diff_app.output.getvalue()
+    assert f"1 file changed since your {which} message" in out and f"-{old}" in out
     assert "+listed" in out and "later" not in out and "unrelated" not in out
     assert path.read_text() == "later\n"
 
 
-def test_diff_pick_does_not_include_descendants_of_a_replaced_file(diff_app, tmp_path):
-    work, state = tmp_path / "work", tmp_path / "session"
-    work.mkdir()
-    state.mkdir()
-    path = work / "config"
+def test_diff_pick_does_not_include_descendants_of_a_replaced_file(diff_app):
+    path = diff_app.snaps.workdir / "config"
     path.write_text("old\n")
-    diff_app.snaps = ui.Snapshots(state, work)
-    diff_app.snaps.checkpoint("edit")
+    assert diff_app.snaps.checkpoint("edit")
     path.unlink()
     path.mkdir()
     (path / "child").write_text("unrelated\n")
-    diff_app.select.return_value = 0
+    diff_app.pt_input.send_text("\r")
     diff_app.command("/diff --pick")
     out = diff_app.output.getvalue()
     assert "-old" in out and "unrelated" not in out and "1 file changed" in out
+    diff_app.command("/diff config")                    # an explicit path still includes the whole folder
+    assert "+unrelated" in diff_app.output.getvalue()
 
 
-def test_diff_pick_cancel_and_empty_list_do_not_load_patches(diff_app):
+def test_diff_pick_cancels_then_filters_to_one_literal_binary_file(diff_app):
+    snaps = diff_app.snaps
+    assert snaps.checkpoint("edit")
+    (snaps.workdir / "iconA.bin").write_text("unrelated\n")
+    (snaps.workdir / "icon[aA].bin").write_bytes(b"\0image")
+    snaps._git = Mock(wraps=snaps._git)
+    diff_app.pt_input.send_text("\x1b")
     diff_app.command("/diff --pick")
+    screen = diff_app.screen.getvalue()
+    assert "Changed files" in screen and "A  binary" in screen and "iconA.bin" in screen
     assert not diff_app.output.getvalue()
-    diff_app.snaps.diff.return_value["files"] = []
+    reads = [c.args for c in snaps._git.call_args_list if c.args[0] == "diff"]
+    assert reads and all("--numstat" in args or "--name-status" in args for args in reads)
+
+    diff_app.pt_input.send_text("[aA]\r")
+    diff_app.command("/diff --pick")
+    out = diff_app.output.getvalue()
+    assert "A  icon[aA].bin  binary" in out and "Binary files" in out
+    assert "1 file changed" in out and "unrelated" not in out
+
+
+def test_diff_pick_empty_and_plain_output_do_not_prompt_or_load_patches(diff_app):
+    assert diff_app.snaps.checkpoint("edit")
+    diff_app.select = Mock()
     diff_app.command("/diff --pick")
     assert "No file changes since your last message" in diff_app.output.getvalue()
-    diff_app.select.assert_called_once()
-    assert diff_app.snaps.diff.call_args_list == [invocation("last", max_chars=0, path="")] * 2
-
-
-def test_diff_pick_plain_output_lists_files_and_how_to_inspect_one(diff_app):
+    (diff_app.snaps.workdir / "other.py").write_text("unrelated\n")
     diff_app.c.is_terminal = False
     diff_app.command("/diff --pick all")
     diff_app.select.assert_not_called()
     out = diff_app.output.getvalue()
-    assert "other.py" in out and "Use /diff all PATH" in out
+    assert "other.py" in out and "Use /diff all PATH" in out and "unrelated" not in out
 
 
 @pytest.mark.parametrize("arg,base,path", [("", "last", ""), ("all", "first", ""), ("a b", "last", "a b"),
                                            ("all --pick", "first", "--pick"), ("--pick me", "last", "--pick me")])
 def test_diff_only_picks_on_explicit_request(diff_app, arg, base, path):
+    diff_app.select = Mock()
+    diff_app.snaps.entries = Mock(return_value=[{"commit": "first"}, {"commit": "last"}])
+    diff_app.snaps.diff = Mock(return_value={"files": []})
     diff_app.command(f"/diff {arg}")
     diff_app.select.assert_not_called()
     diff_app.snaps.diff.assert_called_once_with(base, max_chars=10_000_000, path=path)
